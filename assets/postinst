@@ -139,5 +139,45 @@ else
   warn "控制台 10s 内未就绪；排查: journalctl -u ${UNIT} -n 50 --no-pager"
 fi
 
+# 11) 诊断快照（1.104.5-5）：用户下次报「502 / 打不开」时，日志里直接带证据。
+# 全部命令都容错 + 超时，任何一步失败都不影响安装（postinst 恒以 0 退出）。
+snapshot() {
+  {
+    echo
+    echo "=== 诊断快照 $(date -Is 2>/dev/null || date) ==="
+    echo "package: ${APPID} @VERSION@"
+    if command -v systemctl >/dev/null 2>&1; then
+      echo "--- systemctl is-active ${UNIT} ${WEB_UNIT} ---"
+      t 10 systemctl is-active "$UNIT" "$WEB_UNIT" 2>&1 || true
+      echo "--- systemctl status ${UNIT} --no-pager -l ---"
+      t 15 systemctl status "$UNIT" --no-pager -l 2>&1 || true
+      echo "--- systemctl status ${WEB_UNIT} --no-pager -l ---"
+      t 15 systemctl status "$WEB_UNIT" --no-pager -l 2>&1 || true
+      echo "--- journalctl -u ${UNIT} -n 30 --no-pager ---"
+      t 15 journalctl -u "$UNIT" -n 30 --no-pager 2>&1 || true
+      echo "--- journalctl -u ${WEB_UNIT} -n 30 --no-pager ---"
+      t 15 journalctl -u "$WEB_UNIT" -n 30 --no-pager 2>&1 || true
+    else
+      echo "(systemctl 不存在，跳过服务状态)"
+    fi
+    echo "--- ss -ltnp | grep 8088 ---"
+    if command -v ss >/dev/null 2>&1; then
+      t 10 ss -ltnp 2>/dev/null | grep 8088 || echo "(没有进程监听 8088)"
+    else
+      echo "(ss 不存在)"
+    fi
+    echo "--- ls -l /dev/net/tun ---"
+    ls -l /dev/net/tun 2>&1 || true
+    echo "--- ip -d link show tailscale0 ---"
+    if command -v ip >/dev/null 2>&1; then
+      t 10 ip -d link show tailscale0 2>&1 || true
+    else
+      echo "(ip 不存在)"
+    fi
+    echo "=== 诊断快照结束 ==="
+  } >>"$LOG" 2>&1 || true
+}
+snapshot
+
 log "安装完成。打开方式: http://<NAS 的 IP>:8181/${APPID}/"
 exit 0

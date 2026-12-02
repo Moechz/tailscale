@@ -38,9 +38,13 @@ sha256sum /usr/local/tailscale/bin/tailscaled
 - 新增 TOS 规范文件：`config.ini`、`tailscale.lang`（23 语）、`images/icons/tailscale.svg`、
   `init.d/tailscale.service`、`nginx/tailscale.conf`、`webui.bz2`（入口页）。
 - 自写 systemd 单元，替代上游 `tailscaled.service`：改为**专用非 root 用户 + 最小能力**
-  （`AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW`），并按 TOS 规范去掉 `Restart=`。
+  （`AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW`）。1.104.5-5 起为运行时健壮性
+  启用 `Restart=on-failure` + `RestartSec=5`（仅异常退出时重启；正常 `stop` 不触发，
+  应用中心仍可随时停止），并在 `tailscaled` 启动前以 root 兜底加载 `tun` 模块、
+  创建 `/dev/net/tun`（失败不阻断）。
 - 新增 `tailscale-web.service`：以同一用户运行上游 `tailscale web`，仅监听 `127.0.0.1:8088`。
-- `preinst/postinst`：幂等建用户、创建 TOS 缺失的 `/dev/net/tun` 设备节点、nginx 校验回滚。
+- `preinst/postinst`：幂等建用户、创建 TOS 缺失的 `/dev/net/tun` 设备节点、nginx 校验回滚；
+  `postinst` 末尾把服务状态/日志/端口/TUN 诊断快照写入 `/var/log/tailscale-maint.log`。
 - 未修改 `tailscaled` / `tailscale` 二进制的任何行为参数（除命令行 flag 外）。
 
 ## 4. 可复现构建

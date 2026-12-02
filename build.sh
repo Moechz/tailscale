@@ -170,9 +170,12 @@ PYW
     echo "$APP_ID ($VERSION_FULL) TOS7; urgency=medium"
     echo ""
     echo "  * 基于上游 Tailscale $TS_VERSION（$UPSTREAM_LICENSE）重打包，二进制逐字节一致"
-    echo "  * 专用非 root 用户 + CAP_NET_ADMIN/CAP_NET_RAW；不配置 Restart（平台托管生命周期）"
+    echo "  * 专用非 root 用户 + CAP_NET_ADMIN/CAP_NET_RAW"
+    echo "  * 两个单元 Restart=on-failure + RestartSec=5（仅异常重启，应用中心 stop 仍生效）"
+    echo "  * tailscaled 启动前以 root 兜底加载 tun 并创建 /dev/net/tun（失败不阻断）"
     echo "  * 控制台经平台 nginx 反代至 /tailscale/，仅监听回环 8088"
     echo "  * 自动创建 TOS 缺失的 /dev/net/tun；state 落 /var/lib/tailscale"
+    echo "  * postinst 末尾写诊断快照到 /var/log/tailscale-maint.log"
     echo ""
     echo " -- $MAINTAINER_FULL  $(date -R 2>/dev/null || date '+%a, %d %b %Y %H:%M:%S %z')"
   } > "$STAGE_DIR/usr/share/doc/$APP_ID/changelog.Debian"
@@ -303,10 +306,21 @@ PYS
   chk "主单元 User=tailscale"        grep -q '^User=tailscale$' "$U"
   if grep -q '^User=root$' "$U"; then bad "主单元不得 User=root"; else ok "主单元非 root"; fi
   chk "主单元 ExecStart 无变量展开"   grep -qE '^ExecStart=[^$]*$' "$U"
-  if grep -qE '^Restart' "$U"; then bad "主单元不得配置 Restart"; else ok "主单元不配 Restart"; fi
+  chk "主单元 Restart=on-failure"     grep -q '^Restart=on-failure$' "$U"
+  chk "主单元 RestartSec=5"           grep -q '^RestartSec=5$' "$U"
+  chk "主单元 StartLimitBurst=5"      grep -q '^StartLimitBurst=5$' "$U"
+  if grep -q '^Restart=always' "$U" "$W"; then bad "单元不得 Restart=always（App Center 需可停止）"; else ok "单元非 always 重启"; fi
+  chk "主单元 TUN 兜底（root）"       grep -q '^ExecStartPre=-+/bin/sh -c .*mknod /dev/net/tun' "$U"
   chk "主单元含 CAP_NET_ADMIN"       grep -q 'CAP_NET_ADMIN' "$U"
   chk "主单元 NoNewPrivileges"       grep -q '^NoNewPrivileges=true' "$U"
   chk "web 单元仅回环 8088"          grep -q '127.0.0.1:8088' "$W"
+  chk "web 单元 Requires=tailscale"  grep -q '^Requires=tailscale.service$' "$W"
+  chk "web 单元 After=tailscale"     grep -q '^After=tailscale.service$' "$W"
+  chk "web 单元 Restart=on-failure"  grep -q '^Restart=on-failure$' "$W"
+  chk "web 单元 StartLimitBurst=5"   grep -q '^StartLimitBurst=5$' "$W"
+  chk "postinst 含诊断快照"          grep -q '诊断快照' "$ASSETS_DIR/postinst"
+  chk "快照含 journalctl -n 30"      grep -q 'journalctl -u "\$UNIT" -n 30 --no-pager' "$ASSETS_DIR/postinst"
+  chk "快照含 ss/8088 与 tun/链接"   grep -q 'ss -ltnp' "$ASSETS_DIR/postinst"
   if [ "$(ls "$APP/init.d" | wc -l)" -eq 1 ] && [ -f "$APP/init.d/$APP_ID.service" ]; then
     ok "init.d 只放主单元"
   else

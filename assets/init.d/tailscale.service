@@ -31,12 +31,23 @@ CacheDirectoryMode=0750
 # 参数全部写死：systemd 的 ExecStart 只支持基本 ${VAR} 展开，不支持 shell 风格
 # ${VAR:-默认}（会被整串展开为空导致参数残缺 → 启动即崩，指南坑 1）。
 # 需要改监听端口/网卡名时，复制本文件到 /etc/systemd/system/tailscale.service 修改。
+#
+# TUN 启动兜底（1.104.5-5）：以 root 执行（+），失败不阻断（-）。个别 TOS 机型/
+# 开机早期没有 /dev/net/tun（tun 模块未加载或 sysfs 未就绪），tailscaled 会因建不了
+# TUN 直接失败 → 控制台 502。这里先尽力加载模块，再补设备节点。preinst/postinst/
+# tmpfiles 已做同样兜底，本行兜的是「开机早期 tmpfiles 尚未执行」的窗口。
+ExecStartPre=-+/bin/sh -c 'command -v modprobe >/dev/null && modprobe tun 2>/dev/null; [ -c /dev/net/tun ] || mknod /dev/net/tun c 10 200; chmod 666 /dev/net/tun'
 ExecStart=/usr/local/tailscale/bin/tailscaled --state=/var/lib/tailscale/tailscaled.state --socket=/run/tailscale/tailscaled.sock --port=41641 --tun=tailscale0
 # 停止时清理本进程放下的路由 / netfilter 规则（不清会残留，重启后对端不可达）
 ExecStopPost=-/usr/local/tailscale/bin/tailscaled --cleanup
 TimeoutStartSec=30
 TimeoutStopSec=10
-# 生命周期由 TOS 应用中心统一管理，按规范不配置 Restart/RestartSec
+# 运行时健壮性（1.104.5-5）：只在异常退出（崩溃/被杀/启动超时）时重启，绝不用
+# always；`systemctl stop` 属正常退出，不会触发重启，应用中心仍可随时停止。
+# 目的：补一次 /dev/net/tun 就绪、网络尚未 online 等瞬时失败，避免守护进程一
+# 失败就永久躺平（控制台随之 502）。StartLimitBurst=5/60s 防止无限重启。
+Restart=on-failure
+RestartSec=5
 # 运行身份：专用非 root 用户 + 仅保留建 TUN / 改路由所需的能力
 #（tailscaled 必须建 TUN 接口、写路由表，所以需要 NET_ADMIN；不需要 root 全权）
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW

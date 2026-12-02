@@ -1,9 +1,16 @@
 [Unit]
 Description=Tailscale web console (loopback only, proxied by TOS nginx)
 Documentation=https://tailscale.com/kb/
+# 依赖说明（1.104.5-5 实测）：`tailscale web` 在 daemon socket 不存在时**不会**
+# 无限等待——约 5s 后以 1 退出（Failed to connect to local Tailscale daemon
+# ... not running?）。所以这里保留 Requires 而不是改成 Wants：daemon 不在时
+# 控制台即使被拉起也会在取 prefs 时退出，没有意义。daemon 被 Restart 拉起或
+# 平台重新 start 时，下面的 WantedBy 链接会把控制台一并带起来（D-017）。
 After=tailscale.service
 Requires=tailscale.service
 PartOf=tailscale.service
+StartLimitBurst=5
+StartLimitIntervalSec=60
 
 [Service]
 Type=simple
@@ -14,6 +21,10 @@ Environment=XDG_CACHE_HOME=/var/lib/tailscale/.cache
 ExecStart=/usr/local/tailscale/bin/tailscale web --listen 127.0.0.1:8088
 TimeoutStartSec=30
 TimeoutStopSec=10
+# 运行时健壮性（1.104.5-5）：web 进程异常退出时自动拉起（5s 间隔，5 次/60s
+# 上限）。正常 stop 不触发；PartOf= 保证随 tailscale 停止/重启联动。
+Restart=on-failure
+RestartSec=5
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
