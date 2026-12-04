@@ -108,20 +108,125 @@ fi
 [ $main_rc -ne 0 ] && warn "tailscaled 启动失败（rc=$main_rc），排查: journalctl -u ${UNIT} -n 50 --no-pager"
 [ $web_rc  -ne 0 ] && warn "tailscale web 启动失败（rc=$web_rc），排查: journalctl -u ${WEB_UNIT} -n 50 --no-pager"
 
-# 9b) 首装默认值：关闭 MagicDNS（CorpDNS），只做一次
-if [ ! -e "/var/lib/${APPID}/.defaults-applied" ] && [ -x "$APPDIR/bin/tailscale" ]; then
-  dns_rc=1
+# 9b) MagicDNS 校正（D-016 / D-022）：**检测并修复**，不再「只做一次」。
+# 背景（issue #2）：accept-dns 打开后 tailscaled 可能把 /etc/resolv.conf 指向
+# 100.100.100.100；TOS 的 systemd-resolved 是 uplink 模式，MagicDNS 实际不可用，
+# 结果整机 DNS 失效（NAS「上不了网」、关掉应用就恢复）。旧实现只在首装写一次
+# `--accept-dns=false`，首装时 daemon 没起来（issue #1 场景）就会被跳过。
+DEFAULTS_MARKER="/var/lib/${APPID}/.defaults-applied"
+MAGICDNS_ADDR="100.100.100.100"
+
+ts_cli() {  # 以运行用户调用包内 tailscale CLI；失败返回非 0
+  [ -x "$APPDIR/bin/tailscale" ] || return 127
   if command -v runuser >/dev/null 2>&1; then
-    t 8 runuser -u "$APPID" -- "$APPDIR/bin/tailscale" set --accept-dns=false >>"$LOG" 2>&1 && dns_rc=0
+    t 8 runuser -u "$APPID" -- "$APPDIR/bin/tailscale" "$@"
   elif command -v su >/dev/null 2>&1; then
-    t 8 su -s /bin/sh "$APPID" -c "$APPDIR/bin/tailscale set --accept-dns=false" >>"$LOG" 2>&1 && dns_rc=0
-  fi
-  if [ $dns_rc -eq 0 ]; then
-    mkdir -p "/var/lib/${APPID}" 2>/dev/null || true
-    touch "/var/lib/${APPID}/.defaults-applied" 2>/dev/null || true
-    log "已应用首装默认值：MagicDNS 关闭"
+    local q="" a
+    for a in "$@"; do q="$q$(printf '%q' "$a") "; done
+    t 8 su -s /bin/sh "$APPID" -c "$APPDIR/bin/tailscale $q"
   else
-    warn "应用首装默认值失败（不影响隧道功能）"
+    return 127
+  fi
+}
+
+magicdns_evidence() {  # 命中则输出证据文件并返回 0
+  local f real
+  for f in /etc/resolv.conf /run/systemd/resolve/stub-resolv.conf \
+           /run/systemd/resolve/resolv.conf; do
+    [ -f "$f" ] || continue
+    if grep -vE '^[[:space:]]*#' "$f" 2>/dev/null \
+       | grep -qE "(^|[[:space:]])${MAGICDNS_ADDR}([[:space:]]|$)"; then
+      printf '%s' "$f"
+      return 0
+    fi
+  done
+  # /etc/resolv.conf 可能是自定义软链，沿真实路径再查一次
+  real=$(readlink -f /etc/resolv.conf 2>/dev/null) || real=""
+  if [ -n "${real:-}" ] && [ -f "$real" ] \
+     && grep -vE '^[[:space:]]*#' "$real" 2>/dev/null \
+        | grep -qE "(^|[[:space:]])${MAGICDNS_ADDR}([[:space:]]|$)"; then
+    printf '%s' "$real"
+    return 0
+  fi
+  return 1
+}
+
+corpdns_pref() {  # 输出 true / false / unknown
+  local out
+  if out=$(ts_cli debug prefs 2>/dev/null); then
+    if printf '%s' "$out" | grep -qiE '"CorpDNS"[[:space:]]*:[[:space:]]*true'; then
+      printf 'true'
+    elif printf '%s' "$out" | grep -qiE '"CorpDNS"[[:space:]]*:[[:space:]]*false'; then
+      printf 'false'
+    else
+      printf 'unknown'
+    fi
+  else
+    printf 'unknown'
+  fi
+}
+
+set_magicdns_off() { ts_cli set --accept-dns=false >>"$LOG" 2>&1; }
+
+mark_defaults_applied() {
+  mkdir -p "/var/lib/${APPID}" 2>/dev/null || true
+  : > "$DEFAULTS_MARKER" 2>/dev/null || true
+}
+
+restart_units() {
+  command -v systemctl >/dev/null 2>&1 || return 0
+  t 40 systemctl restart "$UNIT" >/dev/null 2>&1 || warn "重启 $UNIT 失败"
+  t 25 systemctl restart "$WEB_UNIT" >/dev/null 2>&1 || warn "重启 $WEB_UNIT 失败"
+}
+
+dns_evidence=$(magicdns_evidence) || dns_evidence=""
+corpdns=$(corpdns_pref)
+if [ -n "$dns_evidence" ]; then
+  log "检测到 MagicDNS 已接管系统 DNS（证据: $dns_evidence 含 $MAGICDNS_ADDR）→ 强制关闭 accept-dns"
+  if set_magicdns_off; then
+    mark_defaults_applied
+    log "已强制设置 accept-dns=false；重启服务让系统 DNS 立即恢复"
+  else
+    # daemon 可能已挂：删标记后重启，由 unit 的 ExecStartPost 在成功启动时兜底
+    rm -f "$DEFAULTS_MARKER" 2>/dev/null || true
+    warn "设置 accept-dns=false 失败；重启后由 unit 首次启动兜底"
+  fi
+  restart_units
+  # 重启后再确认一次，仍被接管则再试一次并留下明确证据
+  dns_evidence2=$(magicdns_evidence) || dns_evidence2=""
+  if [ -n "$dns_evidence2" ]; then
+    if set_magicdns_off; then
+      mark_defaults_applied
+      warn "重启后系统 DNS 仍指向 MagicDNS，已再次设置 accept-dns=false（证据: $dns_evidence2）"
+    else
+      warn "重启后系统 DNS 仍指向 MagicDNS，且无法写入 prefs；请检查 tailscaled 状态"
+    fi
+  else
+    log "系统 DNS 已恢复（/etc/resolv.conf 不再指向 $MAGICDNS_ADDR）"
+  fi
+elif [ "$corpdns" = "true" ] && [ -e "$DEFAULTS_MARKER" ]; then
+  # 我们关闭过（标记存在），现在又是 true：说明用户在控制台里显式打开，尊重用户
+  log "CorpDNS=true 且 resolv.conf 正常；检测到用户显式开启 MagicDNS，保持不动"
+elif [ "$corpdns" = "false" ]; then
+  if [ -e "$DEFAULTS_MARKER" ]; then
+    log "accept-dns 已为 false（MagicDNS 关闭），无需改动"
+  else
+    mark_defaults_applied
+    log "accept-dns 已为 false，补记默认值标记"
+  fi
+elif [ "$corpdns" = "unknown" ]; then
+  # daemon 未就绪：无法判断/写入。由 tailscale.service 的 ExecStartPost 在首次
+  # 成功启动时兜底关闭（见 assets/bin/tailscale-dns-guard.sh）。
+  log "daemon 尚未就绪，跳过 MagicDNS 写入；首次成功启动由 ExecStartPost 兜底"
+else
+  # CorpDNS=true 但没有 .defaults-applied：这是上游默认值（首次登录后就是 true），
+  # 不是用户的显式选择 → 按默认策略关闭。
+  log "CorpDNS=true 且无默认值标记（视为上游默认值）→ 关闭 MagicDNS"
+  if set_magicdns_off; then
+    mark_defaults_applied
+    log "已设置 accept-dns=false（MagicDNS 关闭；手动开启方法见 README）"
+  else
+    warn "写入 accept-dns=false 失败；首次成功启动由 ExecStartPost 兜底"
   fi
 fi
 
@@ -174,6 +279,24 @@ snapshot() {
     else
       echo "(ip 不存在)"
     fi
+    echo "--- /etc/resolv.conf ---"
+    cat /etc/resolv.conf 2>&1 || true
+    echo "--- resolvectl status --no-pager (head -30) ---"
+    if command -v resolvectl >/dev/null 2>&1; then
+      { t 10 resolvectl status --no-pager 2>&1 || true; } | head -30
+    else
+      echo "(resolvectl 不存在)"
+    fi
+    echo "--- tailscale dns status ---"
+    ts_cli dns status 2>&1 | head -40 || true
+    echo "--- ip route show default ---"
+    if command -v ip >/dev/null 2>&1; then
+      t 10 ip route show default 2>&1 || true
+    else
+      echo "(ip 不存在)"
+    fi
+    echo "--- tailscale status ---"
+    ts_cli status 2>&1 | head -20 || true
     echo "=== 诊断快照结束 ==="
   } >>"$LOG" 2>&1 || true
 }

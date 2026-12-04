@@ -105,6 +105,10 @@ stage_stage() {
   cp "$src/tailscale"  "$APP/bin/tailscale"
   chmod 0755 "$APP/bin/tailscaled" "$APP/bin/tailscale"
 
+  # ---- MagicDNS 首次启动兜底（1.104.5-6，D-022）----
+  cp "$ASSETS_DIR/bin/tailscale-dns-guard.sh" "$APP/bin/tailscale-dns-guard.sh"
+  chmod 0755 "$APP/bin/tailscale-dns-guard.sh"
+
   # ---- config.ini ----
   log "  + config.ini（External Open / path=/tailscale/）"
   sed -e "s|@@VERSION@@|$VERSION_FULL|g" \
@@ -171,11 +175,13 @@ PYW
     echo ""
     echo "  * 基于上游 Tailscale $TS_VERSION（$UPSTREAM_LICENSE）重打包，二进制逐字节一致"
     echo "  * 专用非 root 用户 + CAP_NET_ADMIN/CAP_NET_RAW"
+    echo "  * MagicDNS 默认关闭改为「检测并修复」：resolv.conf 被 100.100.100.100 接管则强制关闭并重启"
+    echo "  * 新增 tailscale-dns-guard：首装 daemon 未起来时，首次成功启动兜底关闭 accept-dns"
     echo "  * 两个单元 Restart=on-failure + RestartSec=5（仅异常重启，应用中心 stop 仍生效）"
     echo "  * tailscaled 启动前以 root 兜底加载 tun 并创建 /dev/net/tun（失败不阻断）"
     echo "  * 控制台经平台 nginx 反代至 /tailscale/，仅监听回环 8088"
     echo "  * 自动创建 TOS 缺失的 /dev/net/tun；state 落 /var/lib/tailscale"
-    echo "  * postinst 末尾写诊断快照到 /var/log/tailscale-maint.log"
+    echo "  * postinst 诊断快照含 resolv.conf / resolvectl / tailscale dns status / 默认路由 / tailscale status"
     echo ""
     echo " -- $MAINTAINER_FULL  $(date -R 2>/dev/null || date '+%a, %d %b %Y %H:%M:%S %z')"
   } > "$STAGE_DIR/usr/share/doc/$APP_ID/changelog.Debian"
@@ -199,7 +205,7 @@ PYT
   find "$STAGE_DIR" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
   find "$STAGE_DIR" -type d -exec chmod 0755 {} +
   find "$STAGE_DIR" -type f -exec chmod 0644 {} +
-  chmod 0755 "$APP/bin/tailscaled" "$APP/bin/tailscale"
+  chmod 0755 "$APP/bin/tailscaled" "$APP/bin/tailscale" "$APP/bin/tailscale-dns-guard.sh"
   log "组装完成: $STAGE_DIR"
 }
 
@@ -321,6 +327,18 @@ PYS
   chk "postinst 含诊断快照"          grep -q '诊断快照' "$ASSETS_DIR/postinst"
   chk "快照含 journalctl -n 30"      grep -q 'journalctl -u "\$UNIT" -n 30 --no-pager' "$ASSETS_DIR/postinst"
   chk "快照含 ss/8088 与 tun/链接"   grep -q 'ss -ltnp' "$ASSETS_DIR/postinst"
+  chk "主单元 DNS 首次启动兜底"      grep -q '^ExecStartPost=-/usr/local/tailscale/bin/tailscale-dns-guard.sh$' "$U"
+  chk "DNS 兜底脚本可执行"           test -x "$APP/bin/tailscale-dns-guard.sh"
+  chk "DNS 兜底脚本语法"             sh -n "$ASSETS_DIR/bin/tailscale-dns-guard.sh"
+  chk "postinst 语法"                 bash -n "$ASSETS_DIR/postinst"
+  chk "postinst 含 MagicDNS 检测"     grep -q 'MAGICDNS_ADDR="100.100.100.100"' "$ASSETS_DIR/postinst"
+  chk "postinst 写入 accept-dns=false" grep -q 'set --accept-dns=false' "$ASSETS_DIR/postinst"
+  chk "postinst 读取 CorpDNS"         grep -q 'CorpDNS' "$ASSETS_DIR/postinst"
+  chk "快照含 resolv.conf"            grep -q 'cat /etc/resolv.conf' "$ASSETS_DIR/postinst"
+  chk "快照含 resolvectl"             grep -q 'resolvectl status --no-pager' "$ASSETS_DIR/postinst"
+  chk "快照含 tailscale dns status"   grep -q 'ts_cli dns status' "$ASSETS_DIR/postinst"
+  chk "快照含默认路由"                grep -q 'ip route show default' "$ASSETS_DIR/postinst"
+  chk "快照含 tailscale status"       grep -q 'ts_cli status' "$ASSETS_DIR/postinst"
   if [ "$(ls "$APP/init.d" | wc -l)" -eq 1 ] && [ -f "$APP/init.d/$APP_ID.service" ]; then
     ok "init.d 只放主单元"
   else

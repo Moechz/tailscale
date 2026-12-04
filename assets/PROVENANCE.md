@@ -42,9 +42,16 @@ sha256sum /usr/local/tailscale/bin/tailscaled
   启用 `Restart=on-failure` + `RestartSec=5`（仅异常退出时重启；正常 `stop` 不触发，
   应用中心仍可随时停止），并在 `tailscaled` 启动前以 root 兜底加载 `tun` 模块、
   创建 `/dev/net/tun`（失败不阻断）。
+- 1.104.5-6 起 MagicDNS 默认关闭改为**检测并修复**：`postinst` 每次安装/升级检查
+  `/etc/resolv.conf`（含 `/run/systemd/resolve` 链路），出现 `100.100.100.100` 就
+  强制 `tailscale set --accept-dns=false` 并重启；新增
+  `bin/tailscale-dns-guard.sh` 作为守护进程首次成功启动的兜底（无
+  `.defaults-applied` 标记时关闭一次）。服务单元新增对应 `ExecStartPost`。
 - 新增 `tailscale-web.service`：以同一用户运行上游 `tailscale web`，仅监听 `127.0.0.1:8088`。
 - `preinst/postinst`：幂等建用户、创建 TOS 缺失的 `/dev/net/tun` 设备节点、nginx 校验回滚；
-  `postinst` 末尾把服务状态/日志/端口/TUN 诊断快照写入 `/var/log/tailscale-maint.log`。
+  `postinst` 末尾把服务状态/日志/端口/TUN 及 DNS 诊断快照写入
+  `/var/log/tailscale-maint.log`（1.104.5-6 增加 `resolv.conf`、`resolvectl`、
+  `tailscale dns status`、默认路由、`tailscale status`）。
 - 未修改 `tailscaled` / `tailscale` 二进制的任何行为参数（除命令行 flag 外）。
 
 ## 4. 可复现构建
@@ -60,7 +67,10 @@ sha256sum /usr/local/tailscale/bin/tailscaled
 
 1. 运行身份：上游默认 root；本包用 `tailscale` 用户 + `CAP_NET_ADMIN/CAP_NET_RAW`。
 2. 状态目录：同为 `/var/lib/tailscale`（systemd `StateDirectory=`）。
-3. MagicDNS 依赖 systemd-resolved 的 D-Bus 授权，随包提供最小 polkit 规则
-   （`/etc/polkit-1/rules.d/49-tailscale-resolved.rules`），仅放行 DNS 相关 action。
+3. MagicDNS 默认关闭（`accept-dns=false`，D-016/D-022）。TOS 的 systemd-resolved 是
+   uplink 模式时，tailscaled 直接改 `/etc/resolv.conf` 会让整机 DNS 失效；本包在
+   安装/升级时检测并修复，daemon 首次启动时兜底关闭。随包提供最小 polkit 规则
+   （`/etc/polkit-1/rules.d/49-tailscale-resolved.rules`），仅放行 DNS 相关 action；
+   用户显式开启 MagicDNS 时仍受 TOS 的 resolved 权限模型约束。
 4. 控制台入口：上游 `tailscale web` 默认 `localhost:8088`，本包经 TOS nginx 反代到
    `/tailscale/ui/`，并在 `/tailscale/` 提供入口页。

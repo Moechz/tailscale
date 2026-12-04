@@ -61,10 +61,21 @@ https://<NAS 的 IP>:5443/tailscale/
 
 ### 已知限制
 
-- **MagicDNS 默认关闭**（`--accept-dns=false`）。TOS 的 systemd-resolved 是 uplink 模式，
-  `/etc/resolv.conf` 属 `systemd-resolve`，非 root 的 tailscaled 无法安全接管 DNS。
-  需要在本机解析 tailnet 名称时，可把 TOS 的 DNS 指向 `100.100.100.100`。
-  从**其它设备**访问本机名称不受影响。
+- **MagicDNS 默认关闭，这是有意的安全默认值**（`--accept-dns=false`）。
+  原因：TOS 的 systemd-resolved 是 uplink 模式，非 root 的 tailscaled 无法可靠接管
+  DNS；一旦 tailscaled 把 `/etc/resolv.conf` 指向 `100.100.100.100`，MagicDNS 又解析
+  不了，整台 NAS（包括应用中心和系统更新）会**失去 DNS、表现为「上不了网」**。
+  安装/升级时 `postinst` 会检测 `/etc/resolv.conf`（含 `/run/systemd/resolve` 链路）：
+  只要出现 `100.100.100.100` 就强制关闭并重启服务；daemon 首次成功启动时也会兜底
+  关闭一次。**升级/重装本包会重新校正**，不会沿用被 MagicDNS 接管的状态。
+  确实需要在本机使用 MagicDNS 时，可显式开启：
+
+  ```bash
+  /usr/local/tailscale/bin/tailscale set --accept-dns=true
+  ```
+
+  开启后若再次出现无法上网，执行 `... set --accept-dns=false`，或升级/重装本包让
+  `postinst` 自动校正。从**其它设备**访问本机名称不受影响。
 - TOS 自带的 `tnas0` 占用 `100.82.124.0/22`（与 Tailscale 的 `100.64.0.0/10` 重叠）。
   若本机被分配的 Tailscale IP 恰好落在该 /22，会出现不可达；重新登录换一个 IP 即可。
 
