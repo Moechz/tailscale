@@ -28,6 +28,41 @@ fi
 # 2) 应用目录属主
 [ -d "$APPDIR" ] && { chown -R "${APPID}:${APPID}" "$APPDIR" 2>>"$LOG" || warn "chown 应用目录失败"; }
 
+# 2b) PATH 软链（1.104.5-7，issue #2）：上游二进制只装在
+# /usr/local/tailscale/bin，不在 sudo/普通用户的 PATH 里，`sudo tailscale ...`
+# 会报 "command not found"。在 /usr/local/bin 建稳定入口；**只在目标不存在、
+# 或目标是指向本包路径的符号链接时**创建/更新。用户自己放的同名文件、或指向
+# 别处的链接一律不碰（postrm 也只删指向本包路径的链接）。
+PATH_BIN="/usr/local/bin"
+link_into_path() {  # link_into_path <包内源文件> <PATH 目标>
+  local src=$1 dst=$2 cur=""
+  [ -x "$src" ] || return 0
+  mkdir -p "$PATH_BIN" 2>/dev/null || true
+  if [ -L "$dst" ]; then
+    cur=$(readlink "$dst" 2>/dev/null) || cur=""
+    case "$cur" in
+      "$src"|/usr/local/${APPID}/bin/*)
+        if ln -sfn "$src" "$dst" 2>>"$LOG"; then
+          log "PATH 链接已就绪: $dst -> $src"
+        else
+          warn "无法更新 PATH 链接: $dst -> $src"
+        fi
+        ;;
+      *) warn "$dst 已存在且指向 $cur（非本包），保持不动" ;;
+    esac
+  elif [ -e "$dst" ]; then
+    warn "$dst 已存在且不是本包创建的符号链接，保持不动"
+  else
+    if ln -s "$src" "$dst" 2>>"$LOG"; then
+      log "已建立 PATH 链接: $dst -> $src"
+    else
+      warn "无法建立 PATH 链接: $dst -> $src"
+    fi
+  fi
+}
+link_into_path "$APPDIR/bin/tailscale"  "$PATH_BIN/tailscale"
+link_into_path "$APPDIR/bin/tailscaled" "$PATH_BIN/tailscaled"
+
 # 3) /dev/net/tun（缺失时创建；失败不阻断）
 if [ ! -c /dev/net/tun ]; then
   if mkdir -p /dev/net 2>>"$LOG" && mknod /dev/net/tun c 10 200 2>>"$LOG"; then
@@ -116,14 +151,28 @@ fi
 DEFAULTS_MARKER="/var/lib/${APPID}/.defaults-applied"
 MAGICDNS_ADDR="100.100.100.100"
 
-ts_cli() {  # 以运行用户调用包内 tailscale CLI；失败返回非 0
+ts_cli() {  # 以服务自身 uid 调用包内 tailscale CLI；失败返回非 0
+  # issue #2：localapi 对 unix socket 做 peer 校验，只有 root / daemon 同 uid /
+  # operator 能写 prefs。root 在 peercred 正常时可用；但部分 TOS 的 sudo/提权
+  # 语义不可靠，为实现「同 uid」这一最稳路径，统一切到 tailscale 用户执行。
+  # setpriv 不经过 PAM，优先；runuser/su 作为兜底。
   [ -x "$APPDIR/bin/tailscale" ] || return 127
-  if command -v runuser >/dev/null 2>&1; then
-    t 8 runuser -u "$APPID" -- "$APPDIR/bin/tailscale" "$@"
+  local uid gid
+  uid=$(id -u "$APPID" 2>/dev/null) || return 127
+  gid=$(id -g "$APPID" 2>/dev/null) || gid="$uid"
+  mkdir -p "/var/lib/${APPID}" "/var/lib/${APPID}/.cache" 2>/dev/null || true
+  chown "${uid}:${gid}" "/var/lib/${APPID}" "/var/lib/${APPID}/.cache" 2>/dev/null || true
+  if command -v setpriv >/dev/null 2>&1; then
+    t 8 env "HOME=/var/lib/${APPID}" "XDG_CACHE_HOME=/var/lib/${APPID}/.cache" \
+      setpriv --reuid="$uid" --regid="$gid" --clear-groups -- "$APPDIR/bin/tailscale" "$@"
+  elif command -v runuser >/dev/null 2>&1; then
+    t 8 env "HOME=/var/lib/${APPID}" "XDG_CACHE_HOME=/var/lib/${APPID}/.cache" \
+      runuser -u "$APPID" -- "$APPDIR/bin/tailscale" "$@"
   elif command -v su >/dev/null 2>&1; then
     local q="" a
     for a in "$@"; do q="$q$(printf '%q' "$a") "; done
-    t 8 su -s /bin/sh "$APPID" -c "$APPDIR/bin/tailscale $q"
+    t 8 env "HOME=/var/lib/${APPID}" "XDG_CACHE_HOME=/var/lib/${APPID}/.cache" \
+      su -s /bin/sh "$APPID" -c "$APPDIR/bin/tailscale $q"
   else
     return 127
   fi
@@ -273,6 +322,12 @@ snapshot() {
     fi
     echo "--- ls -l /dev/net/tun ---"
     ls -l /dev/net/tun 2>&1 || true
+    echo "--- ls -l /run/tailscale/tailscaled.sock ---"
+    ls -l /run/tailscale/tailscaled.sock 2>&1 || true
+    echo "--- id ${APPID} ---"
+    id "$APPID" 2>&1 || true
+    echo "--- ls -l /usr/local/bin/tailscale /usr/local/bin/tailscaled ---"
+    ls -l /usr/local/bin/tailscale /usr/local/bin/tailscaled 2>&1 || true
     echo "--- ip -d link show tailscale0 ---"
     if command -v ip >/dev/null 2>&1; then
       t 10 ip -d link show tailscale0 2>&1 || true

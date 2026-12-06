@@ -10,6 +10,26 @@ log() { printf '%s\n' "$*" 2>/dev/null | tee -a "$LOG" 2>/dev/null || true; }
 
 log "=== postrm $1 $(date -Is) ==="
 
+# 1.104.5-7（issue #2）：只删「指向本包 /usr/local/tailscale/bin/*」的 PATH
+# 软链。用户自己放在 /usr/local/bin 的同名文件、或指向别处的链接一律保留；
+# 升级（postrm upgrade）不执行，避免新版 postinst 刚建好的入口被旧脚本删掉。
+remove_path_link() {
+  local dst=$1 cur=""
+  [ -L "$dst" ] || return 0
+  cur=$(readlink "$dst" 2>/dev/null) || cur=""
+  case "$cur" in
+    /usr/local/${APPID}/bin/*)
+      rm -f "$dst" && log "已删除本包 PATH 链接: $dst"
+      ;;
+    *) log "保留非本包 PATH 链接: $dst -> ${cur:-?}" ;;
+  esac
+}
+
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  remove_path_link /usr/local/bin/tailscale
+  remove_path_link /usr/local/bin/tailscaled
+fi
+
 if [ "$1" = "purge" ]; then
   rm -rf "/var/lib/${APPID}" "/run/${APPID}"
   # 应用目录里由 postinst 解压出来的 webui/ 不属于 dpkg 清单，需手动清

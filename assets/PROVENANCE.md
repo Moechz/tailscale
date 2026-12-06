@@ -47,6 +47,15 @@ sha256sum /usr/local/tailscale/bin/tailscaled
   强制 `tailscale set --accept-dns=false` 并重启；新增
   `bin/tailscale-dns-guard.sh` 作为守护进程首次成功启动的兜底（无
   `.defaults-applied` 标记时关闭一次）。服务单元新增对应 `ExecStartPost`。
+- 1.104.5-7 起（issue #2）：
+  - `postinst` 在 `/usr/local/bin` 建 `tailscale` / `tailscaled` 软链（仅在目标
+    不存在或指向本包路径时），`postrm` 只删指向本包路径的软链。
+  - `postinst` 的 `ts_cli` 固定以 `tailscale` uid 调用（`setpriv` → `runuser` → `su`），
+    不依赖 root 的 localapi 写权限。
+  - `tailscale-dns-guard.sh` 继续以服务自身 uid 运行，并在首次成功启动时把
+    `admin` 组第一个 uid>=1000 的普通账号设为 operator；`TS_OPERATOR_USER`
+    可覆盖/关闭。`tailscaled` 没有 `--operator` 命令行参数，operator 是 prefs。
+  - 诊断快照增加 socket 权限、`id tailscale`、`/usr/local/bin` 软链状态。
 - 新增 `tailscale-web.service`：以同一用户运行上游 `tailscale web`，仅监听 `127.0.0.1:8088`。
 - `preinst/postinst`：幂等建用户、创建 TOS 缺失的 `/dev/net/tun` 设备节点、nginx 校验回滚；
   `postinst` 末尾把服务状态/日志/端口/TUN 及 DNS 诊断快照写入
@@ -74,3 +83,6 @@ sha256sum /usr/local/tailscale/bin/tailscaled
    用户显式开启 MagicDNS 时仍受 TOS 的 resolved 权限模型约束。
 4. 控制台入口：上游 `tailscale web` 默认 `localhost:8088`，本包经 TOS nginx 反代到
    `/tailscale/ui/`，并在 `/tailscale/` 提供入口页。
+5. 命令行入口：上游把二进制放在 `/usr/local/tailscale/bin` 时没有 PATH 入口；本包在
+   `/usr/local/bin` 建软链，并默认把 `admin` 组管理员设为 localapi operator
+   （1.104.5-7，均可通过 `TS_OPERATOR_USER`/手动软链调整）。

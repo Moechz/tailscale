@@ -12,6 +12,8 @@
 - **官方组件**：`tailscaled` / `tailscale` 直接取自上游官方静态包（sha256 钉死，逐字节一致）。
 - **最小权限**：以专用非 root 用户 `tailscale` 运行，仅保留 `CAP_NET_ADMIN`、`CAP_NET_RAW`；
   不在 root 下跑守护进程。
+- **标准命令入口**：安装后在 `/usr/local/bin` 提供 `tailscale` / `tailscaled` 软链，
+  `sudo tailscale ...` 和普通用户都能直接调用；卸载只清理指向本包的软链。
 - **不额外开端口**：控制台只监听 `127.0.0.1:8088`，经 TOS 网页服务反代到 `/tailscale/`。
 - **双架构**：`x86_64`（amd64）与 `aarch64`（arm64）。
 - **数据可控**：节点身份保存在 `/var/lib/tailscale`；`apt remove` 保留，`apt purge` 清除。
@@ -41,16 +43,86 @@ https://<NAS 的 IP>:5443/tailscale/
 ## 使用
 
 - 控制台：状态、登录/登出、Tailscale SSH、子网路由、出口节点、更新。
-- 命令行（可选）：
+- **命令行入口**：安装时会在 `/usr/local/bin` 建立软链，指向包内二进制：
 
-```bash
-/usr/local/tailscale/bin/tailscale status
-/usr/local/tailscale/bin/tailscale up
-/usr/local/tailscale/bin/tailscale ip -4
-```
+  ```text
+  /usr/local/bin/tailscale  -> /usr/local/tailscale/bin/tailscale
+  /usr/local/bin/tailscaled -> /usr/local/tailscale/bin/tailscaled
+  ```
+
+  所以下面三种写法等价（`/usr/local/bin` 在 sudo 的 secure_path 里）：
+
+  ```bash
+  tailscale status
+  sudo tailscale status
+  /usr/local/tailscale/bin/tailscale status
+  ```
+
+  `tailscaled` 的入口只用于排查（`tailscaled --help` / 版本核对）；不要手动再起一个
+  daemon，会和 `tailscale.service` 抢 socket 与 TUN。软链只在目标不存在、或目标本来
+  就指向本包路径时才创建/更新；`apt remove` / `apt purge` 也只删除指向本包路径的软链，
+  不会动你自己放在 `/usr/local/bin` 的同名文件。
 
 - 从其它设备访问：`ssh <用户名>@<本机 Tailscale IP>`，或直接访问
   `http://<本机 Tailscale IP>:8181/`。
+
+### 为什么有时需要 `--operator`
+
+`tailscaled` 以专用非 root 用户 `tailscale` 运行。上游 localapi 对 unix socket
+连接做 peer 校验：只有 **root（uid 0）**、**与 daemon 相同的 uid**、或 prefs 里的
+**operator 用户**能修改配置；其它本机用户只能读。
+
+因此出现下面两种现象时不是包坏了：
+
+1. `sudo: tailscale: command not found` —— 旧版本没有 PATH 入口；本版已修（见上）。
+2. `Access denied: checkprefs access denied` —— 调用者不是 root、不是 `tailscale`
+   用户、也不是 operator。常见原因是某些 TOS 终端里的 `sudo` 并没有真正把进程提权到
+   uid 0（CLI 自己会打印 “Use 'sudo tailscale ...'” 提示；该提示只在
+   `os.Getuid() != 0` 时出现，可据此判断）。root 本身在 peercred 正常时是被允许的。
+
+为了让 NAS 管理员不必依赖 sudo，本版在服务首次成功启动时（`ExecStartPost` 的
+`tailscale-dns-guard.sh`，**以服务自身 uid 运行**）自动把 `admin` 组里第一个
+uid>=1000 的普通账号设为 operator（通常就是 TOS 的初始管理员）。已有 operator
+不会被覆盖。手动指定或查看：
+
+```bash
+# 需要 root 或已经是 operator
+sudo tailscale set --operator=$USER
+# 兼容写法：直接以服务用户执行（不经过 sudo 的 peer 校验）
+sudo -u tailscale /usr/local/tailscale/bin/tailscale set --operator=$USER
+tailscale debug prefs | grep -i OperatorUser
+```
+
+设置后该用户可以不走 sudo 直接 `tailscale set ...`。operator 只授予本机 Tailscale
+控制面权限，不是 root 权限。若不想自动设置，在
+`/usr/local/tailscale/tailscale.env` 写 `TS_OPERATOR_USER=none` 后
+`systemctl restart tailscale`。
+
+### 如何手动重开 MagicDNS
+
+默认关闭 `accept-dns`（原因见下）。确认你的 TOS 上 systemd-resolved 能解析
+MagicDNS（`tailscale dns status` 正常、`resolvectl query <设备名>` 有结果）后，可以
+显式开启：
+
+```bash
+# 推荐：以服务自身身份执行，避开 sudo / peer 校验差异
+sudo -u tailscale /usr/local/tailscale/bin/tailscale set --accept-dns=true
+# 如果当前用户已经是 operator，也可以直接：
+tailscale set --accept-dns=true
+```
+
+关闭回去：
+
+```bash
+sudo -u tailscale /usr/local/tailscale/bin/tailscale set --accept-dns=false
+# 或 operator 用户：
+tailscale set --accept-dns=false
+```
+
+开启后若整机 DNS 再次异常，执行上面的关闭命令，或升级/重装本包让 `postinst`
+检测 `/etc/resolv.conf` 并自动校正。升级/重装时，若 `resolv.conf` 没被
+`100.100.100.100` 接管，会保留你的显式开启（`.defaults-applied` 标记）；被接管
+才会强制关回 `false`。
 
 ## 配置
 
@@ -68,14 +140,9 @@ https://<NAS 的 IP>:5443/tailscale/
   安装/升级时 `postinst` 会检测 `/etc/resolv.conf`（含 `/run/systemd/resolve` 链路）：
   只要出现 `100.100.100.100` 就强制关闭并重启服务；daemon 首次成功启动时也会兜底
   关闭一次。**升级/重装本包会重新校正**，不会沿用被 MagicDNS 接管的状态。
-  确实需要在本机使用 MagicDNS 时，可显式开启：
-
-  ```bash
-  /usr/local/tailscale/bin/tailscale set --accept-dns=true
-  ```
-
-  开启后若再次出现无法上网，执行 `... set --accept-dns=false`，或升级/重装本包让
-  `postinst` 自动校正。从**其它设备**访问本机名称不受影响。
+  确实需要在本机使用 MagicDNS 时，按上面「如何手动重开 MagicDNS」执行
+  `sudo -u tailscale /usr/local/tailscale/bin/tailscale set --accept-dns=true` 即可。
+  从**其它设备**访问本机名称不受影响。
 - TOS 自带的 `tnas0` 占用 `100.82.124.0/22`（与 Tailscale 的 `100.64.0.0/10` 重叠）。
   若本机被分配的 Tailscale IP 恰好落在该 /22，会出现不可达；重新登录换一个 IP 即可。
 
@@ -85,6 +152,9 @@ https://<NAS 的 IP>:5443/tailscale/
 sudo apt remove tailscale    # 保留 /var/lib/tailscale（重装免重新登录）
 sudo apt purge tailscale     # 连节点身份一起删除
 ```
+
+两种卸载都会删除 `/usr/local/bin/tailscale`、`/usr/local/bin/tailscaled` 中
+**指向本包路径**的软链；如果你自己创建了同名文件/链接，卸载不会动它。
 
 ## 从源码构建
 

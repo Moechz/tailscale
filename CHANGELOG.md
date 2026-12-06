@@ -1,5 +1,49 @@
 # Changelog
 
+## 1.104.5-7 — 2026-12-07
+
+issue #2 暴露的两个可用性缺陷：
+
+- **PATH 入口**：`postinst` 新增 `/usr/local/bin/tailscale`、`/usr/local/bin/tailscaled`
+  软链（指向 `/usr/local/tailscale/bin/*`），解决 `sudo tailscale ...` 报
+  `sudo: tailscale: command not found`。只在目标不存在、或目标本来是指向本包路径的
+  符号链接时创建/更新；用户自建的同名文件/链接不覆盖。`postrm` 在 remove/purge 时
+  只删除指向本包路径的软链，升级不删。
+- **`checkprefs access denied` 根因与兜底**：
+  - 上游 v1.104.5 的 localapi 权限模型（`ipn/ipnauth/ipnauth.go:IsReadonlyConn`）：
+    uid 0、与 daemon 同 uid、或 operator 可写，其它本机用户只读。root 在 peercred
+    正常时是被允许的——在本机真实 daemon 上实测：root 执行 `set` 通过权限检查
+    （返回业务校验错误），普通用户返回 `checkprefs access denied`。
+  - issue 里的 CLI 提示 `Use 'sudo tailscale ...'` 只在 `os.Getuid() != 0` 时打印
+    （`cmd/tailscale/cli/cli.go`）。这说明那次 `sudo` 实际没有把 CLI 提权到 root；
+    某些 TOS 终端/`sudo` 配置会这样。因此只修 PATH 不够，还要给管理员一个不依赖
+    sudo 的写路径。
+  - `tailscaled` **没有** `--operator` 命令行参数；operator 是 prefs。改由
+    `tailscale-dns-guard.sh`（systemd `User=tailscale`，与服务同 uid，脚本内没有
+    `sudo`/`runuser`/`su`）在首次成功启动时把 `admin` 组第一个 uid>=1000 的普通
+    账号设为 operator；可用 `/usr/local/tailscale/tailscale.env` 的
+    `TS_OPERATOR_USER` 覆盖，设为 `none` 关闭自动设置。已有 operator 不覆盖。
+  - `postinst` 的 `ts_cli` 改为 `setpriv --reuid/--regid`（优先）→ `runuser` → `su`，
+    始终以 tailscale uid 调用；关闭 accept-dns 不再依赖 root 的 localapi 写权限。
+- **文档**：README 新增「命令行入口」「为什么有时需要 `--operator`」「如何手动重开
+  MagicDNS」；`tailscale.env.example` 增加 `TS_OPERATOR_USER`。
+- **诊断快照**：新增 `/run/tailscale/tailscaled.sock` 权限、`id tailscale`、
+  `/usr/local/bin` 软链状态。
+- 官方自测 `TOSAppSelfTestingTool -c` 两个架构均通过（S05 提示不阻断）。
+
+### D-023（1.104.5-7）
+
+- **背景**：issue #2 用户用 `sudo /usr/local/tailscale/bin/tailscale set` 得到
+  `checkprefs access denied`；同一份输出里的 sudo 提示证明 CLI 当时不是 root。
+- **决定**：
+  1. `/usr/local/bin` 软链作为稳定入口；`postinst` 幂等建、`postrm` 白名单删。
+  2. 不把 daemon 改回 root，继续最小权限；operator 由同 uid 的 guard 自动设置，
+     给管理员一个不依赖 sudo 的写路径。
+  3. `tailscale.env` 的 `TS_OPERATOR_USER` 是显式覆盖/关闭开关。
+- **代价**：operator 用户获得本机 Tailscale 控制面权限（不是 root）；多管理员时只
+  自动选第一个，其他管理员仍可用 `sudo -u tailscale ...` 或自行
+  `set --operator=$USER`。
+
 ## 1.104.5-6 — 2026-12-05
 
 DNS 安全加固（issue #2：启用应用后 NAS 上不了网，关掉应用就恢复）：

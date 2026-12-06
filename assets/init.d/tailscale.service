@@ -13,6 +13,8 @@ Group=tailscale
 WorkingDirectory=/usr/local/tailscale
 Environment=HOME=/var/lib/tailscale
 Environment=XDG_CACHE_HOME=/var/lib/tailscale/.cache
+# 可选：TS_OPERATOR_USER=<用户名> 覆盖 ExecStartPost 自动探测的 operator
+#（guard 会读这个环境变量；设 none 关闭自动设置）。
 EnvironmentFile=-/usr/local/tailscale/tailscale.env
 # 状态/运行时/缓存目录由 systemd 创建并自动加入可写路径
 StateDirectory=tailscale
@@ -41,7 +43,9 @@ CacheDirectoryMode=0750
 ExecStartPre=-+/bin/sh -c 'command -v modprobe >/dev/null && modprobe tun 2>/dev/null; [ -c /dev/net/tun ] || mknod /dev/net/tun c 10 200; chmod 666 /dev/net/tun'
 ExecStart=/usr/local/tailscale/bin/tailscaled --state=/var/lib/tailscale/tailscaled.state --socket=/run/tailscale/tailscaled.sock --port=41641 --tun=tailscale0
 # MagicDNS 首次启动兜底（1.104.5-6）：仅在无 .defaults-applied 标记时执行一次；
-# 失败不阻断（-）。脚本见 assets/bin/tailscale-dns-guard.sh。
+# 失败不阻断（-）。1.104.5-7 起同一脚本还负责把 admin 组管理员设为 operator
+#（tailscaled **没有** --operator 命令行参数，operator 是 prefs；由同 uid 的 guard
+# 在服务启动后写入，见 assets/bin/tailscale-dns-guard.sh 与 README）。
 ExecStartPost=-/usr/local/tailscale/bin/tailscale-dns-guard.sh
 # 停止时清理本进程放下的路由 / netfilter 规则（不清会残留，重启后对端不可达）
 ExecStopPost=-/usr/local/tailscale/bin/tailscaled --cleanup
