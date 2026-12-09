@@ -1,12 +1,19 @@
-#!/bin/sh
-# tailscale-dns-guard.sh —— 服务首次成功启动时的 MagicDNS 兜底 + operator 默认值
+#!/bin/bash
+# tailscale-dns-guard.sh —— 首次成功启动时的 MagicDNS 兜底 + operator 默认值
 #
 # 为什么需要它：postinst 在「首装 daemon 没起来」（issue #1）时无法写 prefs，
 # 之后应用中心启动服务、用户登录，上游默认 CorpDNS=true 会让 tailscaled 接管
 # /etc/resolv.conf（100.100.100.100），TOS 的 systemd-resolved 又解析不了 MagicDNS
-# → 整机 DNS 失效。本脚本由 tailscale.service 的 ExecStartPost **以服务自身身份
-# （User=tailscale，uid 与 daemon 相同）** 调用，不经过 sudo/runuser/su，因此
-# localapi 的 peer 校验把调用者视为 daemon 同 uid，写 prefs 一定被允许。
+# → 整机 DNS 失效。本脚本由**独立的 tailscale-guard.service**（1.104.5-8 起）以
+# **服务自身身份（User=tailscale，uid 与 daemon 相同）** 调用，不经过
+# sudo/runuser/su，因此 localapi 的 peer 校验把调用者视为 daemon 同 uid，写 prefs
+# 一定被允许。
+#
+# 为什么从 ExecStartPost 拆出来（issue #3）：ExecStartPost 属于主服务的启动事务，
+# 执行时间计入 tailscale.service 的 TimeoutStartSec=30。实测 daemon socket 不可用时
+# 每次 CLI 调用会阻塞 ~5s，本脚本最多 3 次调用；一旦主服务自身启动偏慢，就会被
+# 判为启动超时并杀掉 tailscaled。现在 guard 有独立的 TimeoutStartSec=20，主服务
+# 启动时间不再受本脚本影响。
 #
 # 语义：
 #   - operator：若 prefs 里还没有 operator，自动选 `admin` 组里第一个 uid>=1000
@@ -16,8 +23,10 @@
 #   - MagicDNS：无 .defaults-applied 标记 → `set --accept-dns=false`，成功后落标记；
 #     有标记 → 不动，尊重用户/升级后的显式选择（postinst 会检测 resolv.conf，
 #     被 MagicDNS 接管时才强制修复）。
-#   - 任何失败 → 以 0 退出（ExecStartPost 前也有 `-`），不阻断 daemon 启动；
-#     标记不落，下次启动再试。
+#   - 任何失败 → 以 0 退出，不影响主服务；标记不落，下次启动再试。
+#
+# 执行预算（1.104.5-8）：每个 CLI 调用 timeout 5，最多 3 次 = 15s，小于 unit 的
+# TimeoutStartSec=20。daemon socket 还不存在时直接跳过 CLI（否则每次空等 5s）。
 set -u
 
 MARKER=/var/lib/tailscale/.defaults-applied
@@ -25,8 +34,10 @@ BIN=/usr/local/tailscale/bin/tailscale
 SOCK=/run/tailscale/tailscaled.sock
 
 ts_run() {  # 以当前（服务）uid 调用 CLI
+  # socket 还没有/不是 socket：立即返回，别让 CLI 空等 5s
+  [ -S "$SOCK" ] || return 1
   if command -v timeout >/dev/null 2>&1; then
-    timeout 10 "$BIN" --socket="$SOCK" "$@"
+    timeout 5 "$BIN" --socket="$SOCK" "$@"
   else
     "$BIN" --socket="$SOCK" "$@"
   fi

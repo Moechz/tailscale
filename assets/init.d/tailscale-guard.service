@@ -1,0 +1,40 @@
+[Unit]
+Description=Tailscale MagicDNS / operator guard (one-shot, isolated from tailscaled start)
+Documentation=https://github.com/Moechz/tailscale
+# 为什么单独成单元（1.104.5-8，issue #3）：
+# -7 把 tailscale-dns-guard.sh 放在 tailscale.service 的 ExecStartPost。ExecStartPost
+# 属于主服务的启动事务，执行时间计入主服务的 TimeoutStartSec=30；而 guard 在 daemon
+# 未就绪时每次 CLI 调用会阻塞约 5s（实测 5.07s），-7 的 operator 逻辑最多 3 次调用
+# （debug prefs / set operator / set accept-dns），最坏 30s。一旦超时，systemd 会把
+# **主服务**判为启动失败并杀掉 tailscaled，接着 Restart 循环 + StartLimit 锁死。
+# 拆成独立 oneshot 后，guard 的超时只会影响它自己（TimeoutStartSec=20），主服务的
+# 启动时间与成功率完全不受影响。
+After=tailscale.service
+Wants=tailscale.service
+# BindsTo：主服务停止/失败时本单元一并失效。否则 RemainAfterExit=yes 会让
+# 「开机时 daemon 没起来、用户后来手动启动」的场景永远不再执行 guard（本单元
+# 仍是 active (exited)）。配合 [Install] 的 WantedBy=tailscale.service，主服务
+# 再次启动时 guard 会重新评估一次；已落 marker 时脚本毫秒级退出。
+BindsTo=tailscale.service
+
+[Service]
+Type=oneshot
+User=tailscale
+Group=tailscale
+Environment=HOME=/var/lib/tailscale
+Environment=XDG_CACHE_HOME=/var/lib/tailscale/.cache
+EnvironmentFile=-/usr/local/tailscale/tailscale.env
+ExecStart=/usr/local/tailscale/bin/tailscale-dns-guard.sh
+# 脚本内部每个 CLI 调用 timeout 5（最多 3 次 = 15s）；20s 是硬上限，留 5s 余量。
+TimeoutStartSec=20
+RemainAfterExit=yes
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=-/var/lib/tailscale -/run/tailscale
+LimitNOFILE=65536
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target tailscale.service

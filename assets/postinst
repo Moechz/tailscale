@@ -7,6 +7,7 @@ set -u
 APPID="tailscale"
 UNIT="tailscale"
 WEB_UNIT="tailscale-web"
+GUARD_UNIT="tailscale-guard"
 APPDIR="/usr/local/${APPID}"
 LOG="/var/log/${APPID}-maint.log"
 
@@ -110,11 +111,20 @@ if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files tailscaled.
   t 20 systemctl disable --now tailscaled.service 2>>"$LOG" || true
 fi
 
-# 7) systemd 重载 + enable（失败只告警）
+# 7) systemd 重载 + 清历史 failed + enable（失败只告警）
+# 1.104.5-8（issue #3）：先 reset-failed。历史版本在启动连续失败后会被 systemd
+# 的 StartLimit 判为 "start request repeated too quickly"，此时直接 restart 仍会被
+# 拒绝；清掉 failed 计数后才能用同一份包把服务真正拉起来（应用中心里那一下
+# 「启用」也才有意义）。三个单元都清，单条失败不影响其余步骤。
 if command -v systemctl >/dev/null 2>&1; then
   t 20 systemctl daemon-reload 2>>"$LOG" || warn "systemctl daemon-reload 失败"
+  for u in "$UNIT" "$WEB_UNIT" "$GUARD_UNIT"; do
+    t 10 systemctl reset-failed "$u" >/dev/null 2>&1 || true
+  done
   t 20 systemctl enable "$UNIT" >/dev/null 2>&1 || warn "enable $UNIT 失败"
   t 20 systemctl enable "$WEB_UNIT" >/dev/null 2>&1 || warn "enable $WEB_UNIT 失败"
+  # guard 独立单元（1.104.5-8）：WantedBy=multi-user.target tailscale.service
+  t 20 systemctl enable "$GUARD_UNIT" >/dev/null 2>&1 || warn "enable $GUARD_UNIT 失败"
 else
   warn "未找到 systemctl（非 systemd 环境？）"
 fi
@@ -135,13 +145,17 @@ if command -v nginx >/dev/null 2>&1; then
 fi
 
 # 9) 启动（升级路径同样 restart）
-main_rc=0; web_rc=0
+main_rc=0; web_rc=0; guard_rc=0
 if command -v systemctl >/dev/null 2>&1; then
   t 40 systemctl restart "$UNIT" || main_rc=$?
   t 25 systemctl restart "$WEB_UNIT" || web_rc=$?
+  # guard 是 oneshot，正常会在上面 restart 主服务时被 WantedBy 依赖拉起；
+  # 这里显式 start 一次兜底（已 active 时为 no-op），失败只告警。
+  t 25 systemctl start "$GUARD_UNIT" || guard_rc=$?
 fi
-[ $main_rc -ne 0 ] && warn "tailscaled 启动失败（rc=$main_rc），排查: journalctl -u ${UNIT} -n 50 --no-pager"
-[ $web_rc  -ne 0 ] && warn "tailscale web 启动失败（rc=$web_rc），排查: journalctl -u ${WEB_UNIT} -n 50 --no-pager"
+[ $main_rc  -ne 0 ] && warn "tailscaled 启动失败（rc=$main_rc），排查: journalctl -u ${UNIT} -n 50 --no-pager"
+[ $web_rc   -ne 0 ] && warn "tailscale web 启动失败（rc=$web_rc），排查: journalctl -u ${WEB_UNIT} -n 50 --no-pager"
+[ $guard_rc -ne 0 ] && warn "tailscale guard 未完成（rc=$guard_rc），排查: journalctl -u ${GUARD_UNIT} -n 50 --no-pager"
 
 # 9b) MagicDNS 校正（D-016 / D-022）：**检测并修复**，不再「只做一次」。
 # 背景（issue #2）：accept-dns 打开后 tailscaled 可能把 /etc/resolv.conf 指向
@@ -236,7 +250,7 @@ if [ -n "$dns_evidence" ]; then
     mark_defaults_applied
     log "已强制设置 accept-dns=false；重启服务让系统 DNS 立即恢复"
   else
-    # daemon 可能已挂：删标记后重启，由 unit 的 ExecStartPost 在成功启动时兜底
+    # daemon 可能已挂：删标记后重启，由 tailscale-guard.service 在成功启动时兜底
     rm -f "$DEFAULTS_MARKER" 2>/dev/null || true
     warn "设置 accept-dns=false 失败；重启后由 unit 首次启动兜底"
   fi
@@ -264,9 +278,9 @@ elif [ "$corpdns" = "false" ]; then
     log "accept-dns 已为 false，补记默认值标记"
   fi
 elif [ "$corpdns" = "unknown" ]; then
-  # daemon 未就绪：无法判断/写入。由 tailscale.service 的 ExecStartPost 在首次
+  # daemon 未就绪：无法判断/写入。由 tailscale-guard.service 在首次
   # 成功启动时兜底关闭（见 assets/bin/tailscale-dns-guard.sh）。
-  log "daemon 尚未就绪，跳过 MagicDNS 写入；首次成功启动由 ExecStartPost 兜底"
+  log "daemon 尚未就绪，跳过 MagicDNS 写入；首次成功启动由 tailscale-guard.service 兜底"
 else
   # CorpDNS=true 但没有 .defaults-applied：这是上游默认值（首次登录后就是 true），
   # 不是用户的显式选择 → 按默认策略关闭。
@@ -275,7 +289,7 @@ else
     mark_defaults_applied
     log "已设置 accept-dns=false（MagicDNS 关闭；手动开启方法见 README）"
   else
-    warn "写入 accept-dns=false 失败；首次成功启动由 ExecStartPost 兜底"
+    warn "写入 accept-dns=false 失败；首次成功启动由 tailscale-guard.service 兜底"
   fi
 fi
 
@@ -301,16 +315,25 @@ snapshot() {
     echo "=== 诊断快照 $(date -Is 2>/dev/null || date) ==="
     echo "package: ${APPID} @VERSION@"
     if command -v systemctl >/dev/null 2>&1; then
-      echo "--- systemctl is-active ${UNIT} ${WEB_UNIT} ---"
-      t 10 systemctl is-active "$UNIT" "$WEB_UNIT" 2>&1 || true
+      echo "--- systemctl is-active ${UNIT} ${WEB_UNIT} ${GUARD_UNIT} ---"
+      t 10 systemctl is-active "$UNIT" "$WEB_UNIT" "$GUARD_UNIT" 2>&1 || true
+      echo "--- systemctl is-failed ${UNIT} ${WEB_UNIT} ${GUARD_UNIT} ---"
+      t 10 systemctl is-failed "$UNIT" "$WEB_UNIT" "$GUARD_UNIT" 2>&1 || true
+      # 1.104.5-8：启动失败时最需要看的三个字段（结果 / 退出码 / 重启次数）
+      echo "--- systemctl show ${UNIT} (Result/ExecMainStatus/NRestarts) ---"
+      t 10 systemctl show "$UNIT" -p Result -p ExecMainStatus -p NRestarts 2>&1 || true
       echo "--- systemctl status ${UNIT} --no-pager -l ---"
       t 15 systemctl status "$UNIT" --no-pager -l 2>&1 || true
       echo "--- systemctl status ${WEB_UNIT} --no-pager -l ---"
       t 15 systemctl status "$WEB_UNIT" --no-pager -l 2>&1 || true
+      echo "--- systemctl status ${GUARD_UNIT} --no-pager -l ---"
+      t 15 systemctl status "$GUARD_UNIT" --no-pager -l 2>&1 || true
       echo "--- journalctl -u ${UNIT} -n 30 --no-pager ---"
       t 15 journalctl -u "$UNIT" -n 30 --no-pager 2>&1 || true
       echo "--- journalctl -u ${WEB_UNIT} -n 30 --no-pager ---"
       t 15 journalctl -u "$WEB_UNIT" -n 30 --no-pager 2>&1 || true
+      echo "--- journalctl -u ${GUARD_UNIT} -n 30 --no-pager ---"
+      t 15 journalctl -u "$GUARD_UNIT" -n 30 --no-pager 2>&1 || true
     else
       echo "(systemctl 不存在，跳过服务状态)"
     fi

@@ -126,10 +126,13 @@ stage_stage() {
   cp "$ASSETS_DIR/images/icons/$APP_ID.svg" "$APP/images/icons/$APP_ID.svg"
 
   # ---- systemd 单元（init.d 只放主单元，辅助单元只落 /etc/systemd/system，坑 11）----
-  log "  + init.d/$APP_ID.service + /etc/systemd/system/（主 + web 双单元）"
+  log "  + init.d/$APP_ID.service + /etc/systemd/system/（主 + web + guard 三单元）"
   cp "$ASSETS_DIR/init.d/$APP_ID.service" "$APP/init.d/$APP_ID.service"
   cp "$ASSETS_DIR/init.d/$APP_ID.service" "$STAGE_DIR/etc/systemd/system/$APP_ID.service"
   cp "$ASSETS_DIR/init.d/$APP_ID-web.service" "$STAGE_DIR/etc/systemd/system/$APP_ID-web.service"
+  # 1.104.5-8（issue #3）：guard 从主单元 ExecStartPost 拆成独立 oneshot。
+  # 辅助单元**不能**进 init.d/（坑 11：多单元会让应用中心安装流程静默失败）。
+  cp "$ASSETS_DIR/init.d/$APP_ID-guard.service" "$STAGE_DIR/etc/systemd/system/$APP_ID-guard.service"
 
   # ---- nginx（双落盘）----
   cp "$ASSETS_DIR/nginx/$APP_ID.conf" "$APP/nginx/$APP_ID.conf"
@@ -181,6 +184,10 @@ PYW
     echo "  * 1.104.5-7：postrm 只删除指向本包路径的软链，保留用户自建入口"
     echo "  * 1.104.5-7：DNS guard 以服务同 uid 调用；自动把 admin 组管理员设为 operator"
     echo "  * 1.104.5-7：文档补充命令行入口 / operator / 手动重开 MagicDNS"
+    echo "  * 1.104.5-8：DNS guard 从 tailscale.service 的 ExecStartPost 拆成独立 tailscale-guard.service"
+    echo "  * 1.104.5-8：主服务启动时间不再包含 guard；guard 自身 TimeoutStartSec=20、每个 CLI timeout 5"
+    echo "  * 1.104.5-8：tailscale/tailscale-web 的 StartLimitIntervalSec=0，反复失败后仍可手动启动"
+    echo "  * 1.104.5-8：postinst 先 reset-failed 再 restart；prerm/postrm 同步 disable tailscale-guard"
     echo "  * 两个单元 Restart=on-failure + RestartSec=5（仅异常重启，应用中心 stop 仍生效）"
     echo "  * tailscaled 启动前以 root 兜底加载 tun 并创建 /dev/net/tun（失败不阻断）"
     echo "  * 控制台经平台 nginx 反代至 /tailscale/，仅监听回环 8088"
@@ -195,6 +202,7 @@ PYW
             "$STAGE_DIR/etc/nginx/conf.d/$APP_ID.conf" \
             "$STAGE_DIR/etc/systemd/system/$APP_ID.service" \
             "$STAGE_DIR/etc/systemd/system/$APP_ID-web.service" \
+            "$STAGE_DIR/etc/systemd/system/$APP_ID-guard.service" \
             "$STAGE_DIR/etc/tmpfiles.d/$APP_ID.conf" \
             "$STAGE_DIR/etc/polkit-1/rules.d/49-tailscale-resolved.rules" \
             "$APP/$APP_ID.env.example" "$APP/privacy-policy.html" "$APP/PROVENANCE.md" <<'PYT'
@@ -313,27 +321,51 @@ PYS
   log "校验 systemd 单元"
   local U="$STAGE_DIR/etc/systemd/system/$APP_ID.service"
   local W="$STAGE_DIR/etc/systemd/system/$APP_ID-web.service"
+  local G="$STAGE_DIR/etc/systemd/system/$APP_ID-guard.service"
   chk "主单元 User=tailscale"        grep -q '^User=tailscale$' "$U"
   if grep -q '^User=root$' "$U"; then bad "主单元不得 User=root"; else ok "主单元非 root"; fi
   chk "主单元 ExecStart 无变量展开"   grep -qE '^ExecStart=[^$]*$' "$U"
   chk "主单元 Restart=on-failure"     grep -q '^Restart=on-failure$' "$U"
   chk "主单元 RestartSec=5"           grep -q '^RestartSec=5$' "$U"
   chk "主单元 StartLimitBurst=5"      grep -q '^StartLimitBurst=5$' "$U"
+  # 1.104.5-8（issue #3）：关掉限流，避免反复失败后 start 被拒绝
+  chk "主单元 StartLimitIntervalSec=0" grep -q '^StartLimitIntervalSec=0$' "$U"
   if grep -q '^Restart=always' "$U" "$W"; then bad "单元不得 Restart=always（App Center 需可停止）"; else ok "单元非 always 重启"; fi
   chk "主单元 TUN 兜底（root）"       grep -q '^ExecStartPre=-+/bin/sh -c .*mknod /dev/net/tun' "$U"
   chk "主单元含 CAP_NET_ADMIN"       grep -q 'CAP_NET_ADMIN' "$U"
   chk "主单元 NoNewPrivileges"       grep -q '^NoNewPrivileges=true' "$U"
+  # guard 必须完全离开主服务的启动事务（ExecStartPost 会计入 TimeoutStartSec）
+  if grep -q '^ExecStartPost=' "$U"; then bad "主单元不得再有 ExecStartPost（guard 必须独立）"; else ok "主单元无 ExecStartPost"; fi
   chk "web 单元仅回环 8088"          grep -q '127.0.0.1:8088' "$W"
   chk "web 单元 Requires=tailscale"  grep -q '^Requires=tailscale.service$' "$W"
   chk "web 单元 After=tailscale"     grep -q '^After=tailscale.service$' "$W"
   chk "web 单元 Restart=on-failure"  grep -q '^Restart=on-failure$' "$W"
   chk "web 单元 StartLimitBurst=5"   grep -q '^StartLimitBurst=5$' "$W"
+  chk "web 单元 StartLimitIntervalSec=0" grep -q '^StartLimitIntervalSec=0$' "$W"
+  # guard 独立单元（1.104.5-8）
+  chk "guard 单元存在"                test -f "$G"
+  chk "guard Type=oneshot"            grep -q '^Type=oneshot$' "$G"
+  chk "guard User=tailscale"          grep -q '^User=tailscale$' "$G"
+  chk "guard After=tailscale"         grep -q '^After=tailscale.service$' "$G"
+  chk "guard Wants=tailscale"         grep -q '^Wants=tailscale.service$' "$G"
+  chk "guard BindsTo=tailscale"       grep -q '^BindsTo=tailscale.service$' "$G"
+  chk "guard ExecStart=guard 脚本"    grep -q '^ExecStart=/usr/local/tailscale/bin/tailscale-dns-guard.sh$' "$G"
+  chk "guard TimeoutStartSec=20"      grep -q '^TimeoutStartSec=20$' "$G"
+  chk "guard RemainAfterExit=yes"     grep -q '^RemainAfterExit=yes$' "$G"
+  chk "guard WantedBy 双目标"         grep -q '^WantedBy=multi-user.target tailscale.service$' "$G"
+  chk "postinst enable guard"          grep -q 'systemctl enable "\$GUARD_UNIT"' "$ASSETS_DIR/postinst"
+  chk "postinst reset-failed"          grep -q 'systemctl reset-failed' "$ASSETS_DIR/postinst"
+  chk "postinst 启动 guard"            grep -q 'systemctl start "\$GUARD_UNIT"' "$ASSETS_DIR/postinst"
+  chk "prerm disable guard"            grep -q 'disable --now "\$GUARD_UNIT"' "$ASSETS_DIR/prerm"
+  chk "postrm disable guard"           grep -q 'systemctl disable "tailscale-guard"' "$ASSETS_DIR/postrm"
   chk "postinst 含诊断快照"          grep -q '诊断快照' "$ASSETS_DIR/postinst"
   chk "快照含 journalctl -n 30"      grep -q 'journalctl -u "\$UNIT" -n 30 --no-pager' "$ASSETS_DIR/postinst"
   chk "快照含 ss/8088 与 tun/链接"   grep -q 'ss -ltnp' "$ASSETS_DIR/postinst"
-  chk "主单元 DNS 首次启动兜底"      grep -q '^ExecStartPost=-/usr/local/tailscale/bin/tailscale-dns-guard.sh$' "$U"
   chk "DNS 兜底脚本可执行"           test -x "$APP/bin/tailscale-dns-guard.sh"
-  chk "DNS 兜底脚本语法"             sh -n "$ASSETS_DIR/bin/tailscale-dns-guard.sh"
+  chk "DNS 兜底脚本语法（bash）"      bash -n "$ASSETS_DIR/bin/tailscale-dns-guard.sh"
+  chk "DNS 兜底脚本 shebang bash"     grep -q '^#!/bin/bash$' "$ASSETS_DIR/bin/tailscale-dns-guard.sh"
+  chk "DNS 兜底脚本单次 timeout 5"    grep -q 'timeout 5 "\$BIN"' "$ASSETS_DIR/bin/tailscale-dns-guard.sh"
+  chk "DNS 兜底脚本 socket 预检"      grep -q '\[ -S "\$SOCK" \] || return 1' "$ASSETS_DIR/bin/tailscale-dns-guard.sh"
   chk "postinst 语法"                 bash -n "$ASSETS_DIR/postinst"
   chk "postinst 含 MagicDNS 检测"     grep -q 'MAGICDNS_ADDR="100.100.100.100"' "$ASSETS_DIR/postinst"
   chk "postinst 写入 accept-dns=false" grep -q 'set --accept-dns=false' "$ASSETS_DIR/postinst"
@@ -343,6 +375,8 @@ PYS
   chk "快照含 tailscale dns status"   grep -q 'ts_cli dns status' "$ASSETS_DIR/postinst"
   chk "快照含默认路由"                grep -q 'ip route show default' "$ASSETS_DIR/postinst"
   chk "快照含 tailscale status"       grep -q 'ts_cli status' "$ASSETS_DIR/postinst"
+  chk "快照含 guard 状态"             grep -q 'systemctl status "\$GUARD_UNIT"' "$ASSETS_DIR/postinst"
+  chk "快照含 is-failed"              grep -q 'systemctl is-failed' "$ASSETS_DIR/postinst"
   chk "快照含套接字权限"              grep -qF 'ls -l /run/tailscale/tailscaled.sock' "$ASSETS_DIR/postinst"
   chk "快照含 PATH 链接"              grep -qF 'ls -l /usr/local/bin/tailscale' "$ASSETS_DIR/postinst"
   chk "postinst 建 tailscale 入口"    grep -qF 'link_into_path "$APPDIR/bin/tailscale"' "$ASSETS_DIR/postinst"

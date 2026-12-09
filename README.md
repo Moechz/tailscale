@@ -80,10 +80,10 @@ https://<NAS 的 IP>:5443/tailscale/
    uid 0（CLI 自己会打印 “Use 'sudo tailscale ...'” 提示；该提示只在
    `os.Getuid() != 0` 时出现，可据此判断）。root 本身在 peercred 正常时是被允许的。
 
-为了让 NAS 管理员不必依赖 sudo，本版在服务首次成功启动时（`ExecStartPost` 的
-`tailscale-dns-guard.sh`，**以服务自身 uid 运行**）自动把 `admin` 组里第一个
-uid>=1000 的普通账号设为 operator（通常就是 TOS 的初始管理员）。已有 operator
-不会被覆盖。手动指定或查看：
+为了让 NAS 管理员不必依赖 sudo，本版在服务首次成功启动后由独立的
+`tailscale-guard.service`（`tailscale-dns-guard.sh`，**以服务自身 uid 运行**）
+自动把 `admin` 组里第一个 uid>=1000 的普通账号设为 operator（通常就是 TOS 的
+初始管理员）。已有 operator 不会被覆盖。手动指定或查看：
 
 ```bash
 # 需要 root 或已经是 operator
@@ -145,6 +145,44 @@ tailscale set --accept-dns=false
   从**其它设备**访问本机名称不受影响。
 - TOS 自带的 `tnas0` 占用 `100.82.124.0/22`（与 Tailscale 的 `100.64.0.0/10` 重叠）。
   若本机被分配的 Tailscale IP 恰好落在该 /22，会出现不可达；重新登录换一个 IP 即可。
+
+## 起不来时先看什么（issue #3 / TOS 7.0.1652）
+
+1.104.5-8 起，guard 不再挂在主服务的 `ExecStartPost`，**主服务启动时间不会因为
+guard 的 DNS/operator 探测而超时**；同时关闭了 `StartLimit`，反复失败后仍然可以
+在应用中心点「启动」重试，不会卡在 `start request repeated too quickly`。
+
+如果点启动后仍然没有控制台（`/tailscale/ui/` 502），按顺序执行：
+
+```bash
+# 1) 三个单元各自的状态（tailscaled / web 控制台 / guard）
+systemctl status tailscale tailscale-web tailscale-guard --no-pager -l
+systemctl is-failed tailscale tailscale-web tailscale-guard
+
+# 2) 最直接的失败原因（含 systemd 的 Result / 重启次数）
+systemctl show tailscale -p Result -p ExecMainStatus -p NRestarts
+journalctl -u tailscale -u tailscale-web -u tailscale-guard -n 100 --no-pager
+
+# 3) 安装/升级期间留下的诊断快照（含 resolv.conf、socket、TUN、PATH 链接）
+tail -n 120 /var/log/tailscale-maint.log
+
+# 4) 手动确认二进制本身能不能起来（前台跑，Ctrl-C 结束；不要和 service 同时跑）
+sudo -u tailscale /usr/local/tailscale/bin/tailscaled \
+  --state=/var/lib/tailscale/tailscaled.state \
+  --socket=/run/tailscale/tailscaled.sock --port=41641 --tun=tailscale0
+```
+
+判读要点：
+
+- `tailscale.service` 是 `failed` 且 `Result=timeout`：tailscaled 自己没能在 30s 内
+  READY（TUN、网络、状态文件、权限），与 guard 无关。
+- `tailscale.service` active、`tailscale-web` failed：看 `journalctl -u tailscale-web`；
+  web 在 daemon socket 不可用时约 5s 退出，现版本会自动重试且不限流。
+- `tailscale-guard` failed 但主服务 active：只影响 operator/MagicDNS 默认值，
+  不影响连线；`journalctl -u tailscale-guard` 会说明是哪一步失败。
+- 如果 `/usr/local/tailscale/bin/tailscaled` 前台也起不来，把上面 1)–4) 的完整输出
+  贴到 issue，尤其是 `Result=`、`journalctl` 里 `tailscaled` 的第一条错误、以及
+  `ls -l /dev/net/tun`。
 
 ## 卸载
 

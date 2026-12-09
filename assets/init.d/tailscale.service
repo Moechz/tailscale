@@ -3,8 +3,13 @@ Description=Tailscale node agent
 Documentation=https://tailscale.com/kb/
 Wants=network-online.target
 After=network-online.target systemd-resolved.service
+# 启动频率限制（1.104.5-8，issue #3）：保留 StartLimitBurst 行以兼容平台静态检查，
+# 但把 IntervalSec 设为 0，**关闭限流**。原因：-7 在启动连续失败 5 次后，systemd 会
+# 判定 "start request repeated too quickly"，此后应用中心点「启动」直接拒绝执行，
+# 用户看到的就是「怎么点都不启动」。关掉限流后，即使反复失败，下一次 start 仍会
+# 真正尝试并把失败原因写进 journal，不会被历史计数锁死。
 StartLimitBurst=5
-StartLimitIntervalSec=60
+StartLimitIntervalSec=0
 
 [Service]
 Type=notify
@@ -13,7 +18,7 @@ Group=tailscale
 WorkingDirectory=/usr/local/tailscale
 Environment=HOME=/var/lib/tailscale
 Environment=XDG_CACHE_HOME=/var/lib/tailscale/.cache
-# 可选：TS_OPERATOR_USER=<用户名> 覆盖 ExecStartPost 自动探测的 operator
+# 可选：TS_OPERATOR_USER=<用户名> 覆盖 tailscale-guard.service 自动探测的 operator
 #（guard 会读这个环境变量；设 none 关闭自动设置）。
 EnvironmentFile=-/usr/local/tailscale/tailscale.env
 # 状态/运行时/缓存目录由 systemd 创建并自动加入可写路径
@@ -27,8 +32,8 @@ CacheDirectoryMode=0750
 # tailscaled 会直接改 /etc/resolv.conf；MagicDNS 实际不可用 → 整机 DNS 失效
 # （issue #2「启用应用后 NAS 上不了网」）。postinst 每次安装/升级都会检测
 # resolv.conf，被 100.100.100.100 接管时强制 `tailscale set --accept-dns=false`；
-# 下面的 ExecStartPost 只兜底「首装时 daemon 没起来」（issue #1）的窗口：首次
-# 成功启动且无 .defaults-applied 标记时关闭一次，之后尊重用户的显式选择。
+# 「首装时 daemon 没起来」（issue #1）的窗口由独立的 tailscale-guard.service 兜底
+# （1.104.5-8 起从本单元的 ExecStartPost 拆出，见下）。
 # 注意：accept-dns 是 `tailscale set/up` 的 pref，**不是** tailscaled 的命令行 flag，
 # 写到 ExecStart 会让 daemon 以 2/INVALIDARGUMENT 退出（已实锤）。
 #
@@ -42,11 +47,11 @@ CacheDirectoryMode=0750
 # tmpfiles 已做同样兜底，本行兜的是「开机早期 tmpfiles 尚未执行」的窗口。
 ExecStartPre=-+/bin/sh -c 'command -v modprobe >/dev/null && modprobe tun 2>/dev/null; [ -c /dev/net/tun ] || mknod /dev/net/tun c 10 200; chmod 666 /dev/net/tun'
 ExecStart=/usr/local/tailscale/bin/tailscaled --state=/var/lib/tailscale/tailscaled.state --socket=/run/tailscale/tailscaled.sock --port=41641 --tun=tailscale0
-# MagicDNS 首次启动兜底（1.104.5-6）：仅在无 .defaults-applied 标记时执行一次；
-# 失败不阻断（-）。1.104.5-7 起同一脚本还负责把 admin 组管理员设为 operator
-#（tailscaled **没有** --operator 命令行参数，operator 是 prefs；由同 uid 的 guard
-# 在服务启动后写入，见 assets/bin/tailscale-dns-guard.sh 与 README）。
-ExecStartPost=-/usr/local/tailscale/bin/tailscale-dns-guard.sh
+# 注意（1.104.5-8，issue #3）：**不要**把 tailscale-dns-guard.sh 放回 ExecStartPost。
+# ExecStartPost 属于主服务的启动事务，其执行时间计入下面的 TimeoutStartSec=30；
+# guard 在 daemon 未就绪时每次 CLI 调用会阻塞约 5s（实测），-7 的 operator 逻辑最多
+# 3 次调用，最坏会把**主服务**拖成启动超时并杀掉 tailscaled。现在 guard 是独立的
+# tailscale-guard.service（TimeoutStartSec=20），主服务启动时间不再受它影响。
 # 停止时清理本进程放下的路由 / netfilter 规则（不清会残留，重启后对端不可达）
 ExecStopPost=-/usr/local/tailscale/bin/tailscaled --cleanup
 TimeoutStartSec=30
@@ -54,7 +59,7 @@ TimeoutStopSec=10
 # 运行时健壮性（1.104.5-5）：只在异常退出（崩溃/被杀/启动超时）时重启，绝不用
 # always；`systemctl stop` 属正常退出，不会触发重启，应用中心仍可随时停止。
 # 目的：补一次 /dev/net/tun 就绪、网络尚未 online 等瞬时失败，避免守护进程一
-# 失败就永久躺平（控制台随之 502）。StartLimitBurst=5/60s 防止无限重启。
+# 失败就永久躺平（控制台随之 502）。1.104.5-8 起不再用 StartLimit 限流（见上）。
 Restart=on-failure
 RestartSec=5
 # 运行身份：专用非 root 用户 + 仅保留建 TUN / 改路由所需的能力

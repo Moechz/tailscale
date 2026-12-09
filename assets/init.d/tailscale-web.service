@@ -9,8 +9,11 @@ Documentation=https://tailscale.com/kb/
 After=tailscale.service
 Requires=tailscale.service
 PartOf=tailscale.service
+# 1.104.5-8（issue #3）：与主单元一致，关闭启动频率限制。web 在 daemon 未就绪时
+# 约 5s 就失败退出，5 次/60s 很容易打满；一旦被限流，应用中心再点启动也会被
+# "start request repeated too quickly" 拒绝，控制台就一直 502。
 StartLimitBurst=5
-StartLimitIntervalSec=60
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

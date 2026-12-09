@@ -3,6 +3,7 @@
 set -u
 
 APPID="tailscale"
+GUARD_UNIT="tailscale-guard"
 LOG="/var/log/${APPID}-maint.log"
 
 touch "$LOG" 2>/dev/null || true
@@ -12,11 +13,14 @@ log "=== prerm $1 $(date -Is) ==="
 
 case "$1" in
   remove|deconfigure|purge)
+    # guard 先停，避免它在主服务停止过程中再跑 CLI（1.104.5-8）
+    systemctl disable --now "$GUARD_UNIT" >/dev/null 2>&1 || true
     systemctl disable --now tailscale-web >/dev/null 2>&1 || true
     systemctl disable --now tailscale >/dev/null 2>&1 || true
-    log "已停止并禁用 tailscale / tailscale-web"
+    log "已停止并禁用 tailscale / tailscale-web / tailscale-guard"
     ;;
   *)
+    systemctl stop "$GUARD_UNIT" >/dev/null 2>&1 || true
     systemctl stop tailscale-web >/dev/null 2>&1 || true
     systemctl stop tailscale >/dev/null 2>&1 || true
     log "已停止服务（保留 enable 状态，升级后仍随开机自启）"

@@ -46,7 +46,7 @@ sha256sum /usr/local/tailscale/bin/tailscaled
   `/etc/resolv.conf`（含 `/run/systemd/resolve` 链路），出现 `100.100.100.100` 就
   强制 `tailscale set --accept-dns=false` 并重启；新增
   `bin/tailscale-dns-guard.sh` 作为守护进程首次成功启动的兜底（无
-  `.defaults-applied` 标记时关闭一次）。服务单元新增对应 `ExecStartPost`。
+  `.defaults-applied` 标记时关闭一次）。
 - 1.104.5-7 起（issue #2）：
   - `postinst` 在 `/usr/local/bin` 建 `tailscale` / `tailscaled` 软链（仅在目标
     不存在或指向本包路径时），`postrm` 只删指向本包路径的软链。
@@ -56,6 +56,19 @@ sha256sum /usr/local/tailscale/bin/tailscaled
     `admin` 组第一个 uid>=1000 的普通账号设为 operator；`TS_OPERATOR_USER`
     可覆盖/关闭。`tailscaled` 没有 `--operator` 命令行参数，operator 是 prefs。
   - 诊断快照增加 socket 权限、`id tailscale`、`/usr/local/bin` 软链状态。
+  - 该版把 guard 放在 `tailscale.service` 的 `ExecStartPost`；-8 已拆出（见下）。
+- 1.104.5-8 起（issue #3，TOS 7.0.1652「起了又死 / 点启动没反应」）：
+  - **guard 独立成 `tailscale-guard.service`**：`Type=oneshot`、`User=tailscale`、
+    `After/Wants/BindsTo=tailscale.service`、`RemainAfterExit=yes`、
+    `TimeoutStartSec=20`、`WantedBy=multi-user.target tailscale.service`。
+    主单元删除 `ExecStartPost`，`TimeoutStartSec=30` 只覆盖 tailscaled 自身启动。
+  - guard 脚本改 `#!/bin/bash`、每次 CLI `timeout 5`、调用前检查 socket 存在
+    （socket 不在时不再让 CLI 空等 5.07s）。
+  - `tailscale.service` / `tailscale-web.service` 均 `StartLimitIntervalSec=0`，
+    避免 5 次失败后被 systemd 拒绝后续 start。
+  - `postinst` 先 `reset-failed` 再 enable/restart；`prerm/postrm` 同步
+    `enable/disable tailscale-guard`；诊断快照增加 `is-failed`、`Result`、
+    `NRestarts` 与 guard 的 journal。
 - 新增 `tailscale-web.service`：以同一用户运行上游 `tailscale web`，仅监听 `127.0.0.1:8088`。
 - `preinst/postinst`：幂等建用户、创建 TOS 缺失的 `/dev/net/tun` 设备节点、nginx 校验回滚；
   `postinst` 末尾把服务状态/日志/端口/TUN 及 DNS 诊断快照写入

@@ -1,5 +1,108 @@
 # Changelog
 
+## 1.104.5-8 — 2026-12-10
+
+issue #3：「TOS 7.0.1652 上安装 / 启用 1.104.5-7 后不启动，控制台
+`/tailscale/ui/` 502，应用中心点启动没反应」。本版只改打包层/服务单元/文档；
+上游二进制不变（仍是官方 1.104.5 静态包，sha256 钉死）。
+
+### 0. 根因判断（证据 / 反证）
+
+**主因（可复现、且是 -7 相对 -6 的唯一运行时差异）：guard 被放在
+`ExecStartPost`，其耗时计入主服务的 `TimeoutStartSec=30`。**
+
+- `systemd.service(5)`：`ExecStartPost=` 属于 unit 的启动事务；`TimeoutStartSec=`
+  覆盖从 start job 开始到 `ExecStartPost` 全部完成的时间。超时后 systemd 按
+  `TimeoutStartFailureMode=terminate`（默认）杀掉该 unit 的所有进程——包括
+  **已经 READY 的 tailscaled**，unit 进入 failed，随后 `Restart=on-failure` 拉起，
+  再次超时……形成「起了又死」。
+- -7 与 -6 的 unit 逐字节 diff 只有注释；`postinst` 多出的 PATH 软链与 `setpriv`
+  不参与启动；**guard 是唯一新增的运行期负载**。guard 的 diff 新增了
+  `apply_operator()`（`debug prefs` + `set --operator`），加上原有的
+  `set --accept-dns=false`，最多 3 次 CLI。
+- 本机实测（同一份 -7 二进制，隔离 userspace daemon）：
+  - daemon socket 不存在时，**每次** `tailscale` CLI 调用固定阻塞 **5.07s**
+    （safesocket 重试；不是 0s）；
+  - 用「每次调用卡 25s 的假 CLI」测 guard 最坏耗时：
+    - `-6` guard（1 次 CLI，`timeout 10`）= **10s**；
+    - `-7` guard（3 次 CLI，各 `timeout 10`）= **30s**；
+  - **30s 正好等于主服务的 `TimeoutStartSec=30`**。即使每次只按实测的 5.07s
+    计算，-7 也比 -6 多 10s 的纯等待；TOS 开机早期 tailscaled 本身再慢几秒，
+    就会越线。这解释了「-7 才出问题」。
+- 反证/边界：健康 daemon 上 3 次 CLI 都是 **0.00s**（实测），所以该缺陷只在
+  **daemon 未就绪 / socket 无响应 / NSS 慢**时触发——这恰好是开机与首装窗口。
+  我们无法拿到用户的 `journalctl`，因此不能 100% 断言他那台机器就是这一条；
+  但它是 -7 唯一能造成「启动被拖死」的新增因素，且数值上刚好卡在 30s。
+
+**次因（放大器）：`StartLimitBurst=5` + `StartLimitIntervalSec=60`。**
+
+- 上述超时/失败循环每次约 35s（30s 启动 + 5s RestartSec），超过 60s 窗口后计数
+  会滚动；但如果 tailscaled 在开机早期**快速失败**（TUN 未就绪、network 未
+  online），5 次只需 ~25s，就会命中限流，之后 `systemctl start` 直接返回
+  `start request repeated too quickly`——应用中心点「启动」没有任何反应。
+- 用户的截图时间线与此一致：应用中心显示「有効化成功」但 `/tailscale/ui/` 502，
+  之后又显示「有効になっていません」。应用中心那句成功很可能只代表 `enable`
+  成功，而 unit 已被限流/failed；但我们没有平台实现可证实这一点。
+- **反证**：限流本身不是 -7 引入的（-5 起就有），单靠它无法解释「-7 才坏」；
+  它是把「一次启动超时」放大成「永久点不动」的第二个陷阱，所以两个都拆。
+
+**`#!/bin/sh` + `local`：不是根因，但顺手修掉。**
+
+- dash 与 busybox ash 都支持 `local`，TOS 上更可能是 bash 作为 /bin/sh；脚本在
+  语法层面没有错。但为了不再依赖 /bin/sh 的实现差异，shebang 改为
+  `#!/bin/bash`（包内 postinst/prerm 本来就是 bash）。
+
+**仍未解释的证据：手动安装 -7 在 0% 显示「インストール失敗！」。**
+
+- 这张截图不是「服务起不来」，而是**安装流程本身失败**；它与 guard 超时无关，
+  也无法用本仓库的单元变更解释。可能原因：平台安装收尾/注册失败（已知坑 11/11b，
+  如 SmackFS 缺失时 `spcackload` 返回 1，界面回滚但 dpkg 实际已装）、旧 failed
+  状态阻塞 `systemctl restart`、或 App Center 的安装超时。本版用
+  `reset-failed` + 缩短 guard 预算降低了后两者；若仍复现，需要
+  `journalctl -u application` 与 `dpkg` 日志定位（见 README「起不来时」）。
+
+### 1. 修复内容
+
+- **新增 `tailscale-guard.service`**（`Type=oneshot`、`User=tailscale`、
+  `After/Wants=tailscale.service`、`BindsTo=tailscale.service`、
+  `RemainAfterExit=yes`、`TimeoutStartSec=20`、`WantedBy=multi-user.target
+  tailscale.service`）。主单元**删除** `ExecStartPost`，启动时间不再包含 guard。
+  `BindsTo` 保证「开机时 daemon 没起来、用户后来手动启动」时 guard 会重新执行
+  （否则 `RemainAfterExit=yes` 会让它永远停在 active (exited)）。
+- **guard 脚本**：
+  - `#!/bin/bash`；
+  - 每次 CLI 调用 `timeout 5`（3 次最多 15s，< unit 的 20s）；
+  - 调用前先 `[ -S "$SOCK" ]`，socket 不存在时立即返回，不再让 CLI 空等 5s；
+  - 语义不变（operator 自动设置 + MagicDNS 首次关闭 + 幂等标记）。
+- **解除启动限流**：`tailscale.service` 与 `tailscale-web.service` 均
+  `StartLimitIntervalSec=0`（保留 `StartLimitBurst=5` 行以兼容平台静态检查；
+  interval 0 时 burst 不生效）。保留 `Restart=on-failure` + `RestartSec=5`。
+  web 单元也改，是因为 daemon 未就绪时 web 约 5s 就失败，同样会 5 次/60s 打满。
+- **postinst**：`daemon-reload` 后对 `tailscale` / `tailscale-web` /
+  `tailscale-guard` 执行 `reset-failed`（容错），再 enable 三个单元、restart
+  主/web、显式 start guard。历史 failed 计数不会再阻塞本次升级。
+- **prerm/postrm**：remove/deconfigure/purge 时 `disable --now tailscale-guard`；
+  升级路径只 stop，保留 enable 状态。
+- **诊断快照**：增加 `is-failed`、`systemctl show -p Result/ExecMainStatus/NRestarts`、
+  guard 的 status/journal。下次用户报「起不来」时，`/var/log/tailscale-maint.log`
+  直接带证据。
+- **文档**：README 新增「起不来时先看什么」；env 示例与 unit 注释同步。
+
+### D-024（1.104.5-8）
+
+- **决定**：任何「启动后的一次性善后动作」（DNS 兜底、operator、迁移）都不放在
+  主服务的 `ExecStartPost`；一律拆独立 oneshot，并给它更短的 `TimeoutStartSec`。
+  主服务只对「tailscaled 自己能否 READY」负责。
+- **决定**：应用中心场景下关闭 `StartLimit`（`StartLimitIntervalSec=0`）。应用
+  中心是人工触发启动，不存在「无限重启打爆系统」的风险；相反，限流会让用户
+  彻底失去重试入口，排障成本更高。
+- **代价**：guard 多一个 unit、多一次 `systemctl enable`；主服务 failed 后不再
+  自动停止重试（`Restart=on-failure` 仍会重试，但没有次数上限——靠 `RestartSec=5`
+  限制频率）。如果未来出现真正的崩溃循环，需要在应用侧而不是 systemd 侧限流。
+- **验证边界**：本沙箱 cgroupfs 只读、无 root，无法启动真实 systemd unit；
+  用 `systemd-analyze verify` + 「独立进程 + timeout」复刻 `TimeoutStartSec`
+  语义验证（见 `test/unit-start-isolation.sh`）。真机 TOS 7.0.1652 仍待用户日志。
+
 ## 1.104.5-7 — 2026-12-07
 
 issue #2 暴露的两个可用性缺陷：

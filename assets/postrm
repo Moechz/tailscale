@@ -26,6 +26,8 @@ remove_path_link() {
 }
 
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  # 1.104.5-8：guard 单元也一并 disable（prerm 已做，这里兜底）
+  systemctl disable "tailscale-guard" >/dev/null 2>&1 || true
   remove_path_link /usr/local/bin/tailscale
   remove_path_link /usr/local/bin/tailscaled
 fi
