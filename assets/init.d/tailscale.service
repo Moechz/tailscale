@@ -3,23 +3,21 @@ Description=Tailscale node agent
 Documentation=https://tailscale.com/kb/
 Wants=network-online.target
 After=network-online.target systemd-resolved.service
-# 启动频率限制（1.104.5-8，issue #3）：保留 StartLimitBurst 行以兼容平台静态检查，
-# 但把 IntervalSec 设为 0，**关闭限流**。原因：-7 在启动连续失败 5 次后，systemd 会
-# 判定 "start request repeated too quickly"，此后应用中心点「启动」直接拒绝执行，
-# 用户看到的就是「怎么点都不启动」。关掉限流后，即使反复失败，下一次 start 仍会
-# 真正尝试并把失败原因写进 journal，不会被历史计数锁死。
 StartLimitBurst=5
 StartLimitIntervalSec=0
 
 [Service]
-Type=notify
 User=tailscale
 Group=tailscale
+# 启动频率限制（1.104.5-8，issue #3）：保留 StartLimitBurst 以兼容平台静态检查，
+# 把 IntervalSec 设为 0 关闭限流；反复失败后仍可在应用中心点「启动」重试，
+# 不会卡在 "start request repeated too quickly"。
+Type=notify
 WorkingDirectory=/usr/local/tailscale
 Environment=HOME=/var/lib/tailscale
 Environment=XDG_CACHE_HOME=/var/lib/tailscale/.cache
-# 可选：TS_OPERATOR_USER=<用户名> 覆盖 tailscale-guard.service 自动探测的 operator
-#（guard 会读这个环境变量；设 none 关闭自动设置）。
+# 可选：TS_OPERATOR_USER=<用户名> 覆盖 tailscale-guard.service 自动探测的
+# operator（guard 会读这个环境变量；设 none 关闭自动设置）。
 EnvironmentFile=-/usr/local/tailscale/tailscale.env
 # 状态/运行时/缓存目录由 systemd 创建并自动加入可写路径
 StateDirectory=tailscale
@@ -41,27 +39,25 @@ CacheDirectoryMode=0750
 # ${VAR:-默认}（会被整串展开为空导致参数残缺 → 启动即崩，指南坑 1）。
 # 需要改监听端口/网卡名时，复制本文件到 /etc/systemd/system/tailscale.service 修改。
 #
-# TUN 启动兜底（1.104.5-5）：以 root 执行（+），失败不阻断（-）。个别 TOS 机型/
-# 开机早期没有 /dev/net/tun（tun 模块未加载或 sysfs 未就绪），tailscaled 会因建不了
-# TUN 直接失败 → 控制台 502。这里先尽力加载模块，再补设备节点。preinst/postinst/
-# tmpfiles 已做同样兜底，本行兜的是「开机早期 tmpfiles 尚未执行」的窗口。
-ExecStartPre=-+/bin/sh -c 'command -v modprobe >/dev/null && modprobe tun 2>/dev/null; [ -c /dev/net/tun ] || mknod /dev/net/tun c 10 200; chmod 666 /dev/net/tun'
+# TUN（1.104.5-5 起）：preinst/postinst/tmpfiles 已负责加载 tun 模块并创建
+# /dev/net/tun。1.104.5-9 起（V1 复审）**移除**原来带 `+` 的 root ExecStartPre：
+# 本单元内不再有任何以 root 身份执行的命令，服务、启动前检查、停止后清理
+# 全部只以 User=tailscale 运行。
 ExecStart=/usr/local/tailscale/bin/tailscaled --state=/var/lib/tailscale/tailscaled.state --socket=/run/tailscale/tailscaled.sock --port=41641 --tun=tailscale0
 # 注意（1.104.5-8，issue #3）：**不要**把 tailscale-dns-guard.sh 放回 ExecStartPost。
 # ExecStartPost 属于主服务的启动事务，其执行时间计入下面的 TimeoutStartSec=30；
-# guard 在 daemon 未就绪时每次 CLI 调用会阻塞约 5s（实测），-7 的 operator 逻辑最多
+# guard 在 daemon 未就绪时每次 CLI 调用会阻塞（实测约 5s），-7 的 operator 逻辑最多
 # 3 次调用，最坏会把**主服务**拖成启动超时并杀掉 tailscaled。现在 guard 是独立的
 # tailscale-guard.service（TimeoutStartSec=20），主服务启动时间不再受它影响。
 # 停止时清理本进程放下的路由 / netfilter 规则（不清会残留，重启后对端不可达）
 ExecStopPost=-/usr/local/tailscale/bin/tailscaled --cleanup
 TimeoutStartSec=30
 TimeoutStopSec=10
-# 运行时健壮性（1.104.5-5）：只在异常退出（崩溃/被杀/启动超时）时重启，绝不用
-# always；`systemctl stop` 属正常退出，不会触发重启，应用中心仍可随时停止。
-# 目的：补一次 /dev/net/tun 就绪、网络尚未 online 等瞬时失败，避免守护进程一
-# 失败就永久躺平（控制台随之 502）。1.104.5-8 起不再用 StartLimit 限流（见上）。
-Restart=on-failure
-RestartSec=5
+# 1.104.5-9（S05）：按平台审核意见，主单元与 web 单元均**不配置**
+# Restart=/RestartSec=，生命周期完全由 App Center 管理。
+# 代价：daemon（或 web 控制台）崩溃后不会再自动拉起，用户需要在应用中心
+# 重新启用/启动（或手动 systemctl start tailscale）；这避免与平台生命周期
+# 管理重复，也避免 systemd 与 App Center 互相抢状态。
 # 运行身份：专用非 root 用户 + 仅保留建 TUN / 改路由所需的能力
 #（tailscaled 必须建 TUN 接口、写路由表，所以需要 NET_ADMIN；不需要 root 全权）
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW

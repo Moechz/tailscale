@@ -11,7 +11,8 @@
 - **开箱即用**：桌面图标 → 浏览器登录 → NAS 上线，全程不需要命令行。
 - **官方组件**：`tailscaled` / `tailscale` 直接取自上游官方静态包（sha256 钉死，逐字节一致）。
 - **最小权限**：以专用非 root 用户 `tailscale` 运行，仅保留 `CAP_NET_ADMIN`、`CAP_NET_RAW`；
-  不在 root 下跑守护进程。
+  不在 root 下跑守护进程。三个 unit 均显式设置 `User=tailscale` / `Group=tailscale`，
+  unit 内没有任何 root `+` 前缀命令；详细声明与复核方法见随包 `ROOT-PRIVILEGE.md`。
 - **标准命令入口**：安装后在 `/usr/local/bin` 提供 `tailscale` / `tailscaled` 软链，
   `sudo tailscale ...` 和普通用户都能直接调用；卸载只清理指向本包的软链。
 - **不额外开端口**：控制台只监听 `127.0.0.1:8088`，经 TOS 网页服务反代到 `/tailscale/`。
@@ -131,6 +132,20 @@ tailscale set --accept-dns=false
   `/etc/systemd/system/` 再改，`systemctl daemon-reload && systemctl restart tailscale`。
 - 状态目录：`/var/lib/tailscale`（`tailscaled.state` 含节点密钥，注意备份与权限）。
 
+### 服务生命周期与崩溃恢复
+
+1.104.5-9 起按平台审核意见（S05），`tailscale.service` 与 `tailscale-web.service`
+都**不再配置** `Restart=` / `RestartSec=`，服务生命周期完全交给 App Center：
+
+- 正常停止：应用中心「停用」或 `systemctl stop`，不会自动拉起。
+- **崩溃/被杀**：daemon 或 web 控制台**不会自动重启**，需要到应用中心重新启用/启动
+  （或手动 `systemctl start tailscale tailscale-web`）。这是移除 `Restart=` 的代价；
+  它避免了 systemd 与 App Center 双重管理造成的状态不一致。
+- 反复启动失败不会被 systemd 限流：`StartLimitIntervalSec=0` 保留，下一次手动启动
+  仍会真正尝试，并把失败原因写进 journal。
+- 开机自启仍由 `WantedBy=multi-user.target` + `systemctl enable` 负责；`tailscale-guard`
+  仍是独立 oneshot（`BindsTo=tailscale.service`），不参与主服务启动事务。
+
 ### 已知限制
 
 - **MagicDNS 默认关闭，这是有意的安全默认值**（`--accept-dns=false`）。
@@ -151,6 +166,9 @@ tailscale set --accept-dns=false
 1.104.5-8 起，guard 不再挂在主服务的 `ExecStartPost`，**主服务启动时间不会因为
 guard 的 DNS/operator 探测而超时**；同时关闭了 `StartLimit`，反复失败后仍然可以
 在应用中心点「启动」重试，不会卡在 `start request repeated too quickly`。
+1.104.5-9 起按 S05 移除了 `Restart=`：服务崩溃后不会自愈，需要回到应用中心
+重新启用/启动。`/dev/net/tun` 由 `preinst`/`postinst`/`tmpfiles` 负责，主单元里
+不再有以 root 执行的 `ExecStartPre`。
 
 如果点启动后仍然没有控制台（`/tailscale/ui/` 502），按顺序执行：
 
@@ -177,7 +195,8 @@ sudo -u tailscale /usr/local/tailscale/bin/tailscaled \
 - `tailscale.service` 是 `failed` 且 `Result=timeout`：tailscaled 自己没能在 30s 内
   READY（TUN、网络、状态文件、权限），与 guard 无关。
 - `tailscale.service` active、`tailscale-web` failed：看 `journalctl -u tailscale-web`；
-  web 在 daemon socket 不可用时约 5s 退出，现版本会自动重试且不限流。
+  web 在 daemon socket 不可用时约 5s 退出。1.104.5-9 起它不会自动重启，需在
+  应用中心重新启用/启动（或手动 `systemctl start tailscale-web`）。
 - `tailscale-guard` failed 但主服务 active：只影响 operator/MagicDNS 默认值，
   不影响连线；`journalctl -u tailscale-guard` 会说明是哪一步失败。
 - 如果 `/usr/local/tailscale/bin/tailscaled` 前台也起不来，把上面 1)–4) 的完整输出
@@ -203,7 +222,8 @@ TARGET_ARCH=arm64 ./build.sh all
 ```
 
 构建只依赖 `bash`、`python3`、`ar`、`xz`、`curl`；**不需要 dpkg/docker**。
-二进制来源与校验值见 `config.env` 与 `assets/PROVENANCE.md`。
+二进制来源与校验值见 `config.env` 与 `assets/PROVENANCE.md`；非 root 运行声明见
+随包 `ROOT-PRIVILEGE.md`。
 
 ## 许可
 

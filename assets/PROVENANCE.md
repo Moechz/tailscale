@@ -38,10 +38,9 @@ sha256sum /usr/local/tailscale/bin/tailscaled
 - 新增 TOS 规范文件：`config.ini`、`tailscale.lang`（23 语）、`images/icons/tailscale.svg`、
   `init.d/tailscale.service`、`nginx/tailscale.conf`、`webui.bz2`（入口页）。
 - 自写 systemd 单元，替代上游 `tailscaled.service`：改为**专用非 root 用户 + 最小能力**
-  （`AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW`）。1.104.5-5 起为运行时健壮性
-  启用 `Restart=on-failure` + `RestartSec=5`（仅异常退出时重启；正常 `stop` 不触发，
-  应用中心仍可随时停止），并在 `tailscaled` 启动前以 root 兜底加载 `tun` 模块、
-  创建 `/dev/net/tun`（失败不阻断）。
+  （`AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW`）。1.104.5-5 至 -8 曾启用
+  `Restart=on-failure` + `RestartSec=5` 并在主单元以 root `+` 兜底加载 `tun`/创建
+  `/dev/net/tun`；1.104.5-9 按平台复审 S05/V1 两项一起移除（见下）。
 - 1.104.5-6 起 MagicDNS 默认关闭改为**检测并修复**：`postinst` 每次安装/升级检查
   `/etc/resolv.conf`（含 `/run/systemd/resolve` 链路），出现 `100.100.100.100` 就
   强制 `tailscale set --accept-dns=false` 并重启；新增
@@ -69,8 +68,20 @@ sha256sum /usr/local/tailscale/bin/tailscaled
   - `postinst` 先 `reset-failed` 再 enable/restart；`prerm/postrm` 同步
     `enable/disable tailscale-guard`；诊断快照增加 `is-failed`、`Result`、
     `NRestarts` 与 guard 的 journal。
+- 1.104.5-9 起（aarch64 复审 S05 + V1）：
+  - **S05**：`tailscale.service` / `tailscale-web.service` 删除 `Restart=on-failure`
+    与 `RestartSec=5`，生命周期交给 App Center。代价是 daemon/web 崩溃后不再自愈，
+    需在应用中心重新启用；`StartLimitIntervalSec=0` 与独立 guard 保留。
+  - **V1**：主单元删除唯一以 root 执行的 `ExecStartPre=-+...`（TUN 由
+    preinst/postinst/tmpfiles 负责）；三个 unit 都把 `User=tailscale` /
+    `Group=tailscale` 放到 `[Service]` 段首，`[Unit]` 段不再堆叠长注释，便于
+    静态检查直接读到账号声明。`preinst`/`postinst` 的手动安装兜底建号不再用
+    `--system`，新账号落普通 UID 区间（≥1000）。
+  - 新增随包 `ROOT-PRIVILEGE.md`，列明三处账号声明、无 root 前缀命令、最小能力
+    与复核命令。
 - 新增 `tailscale-web.service`：以同一用户运行上游 `tailscale web`，仅监听 `127.0.0.1:8088`。
-- `preinst/postinst`：幂等建用户、创建 TOS 缺失的 `/dev/net/tun` 设备节点、nginx 校验回滚；
+- `preinst/postinst`：幂等建用户（仅手动安装兜底）、创建 TOS 缺失的 `/dev/net/tun`
+  设备节点、nginx 校验回滚；
   `postinst` 末尾把服务状态/日志/端口/TUN 及 DNS 诊断快照写入
   `/var/log/tailscale-maint.log`（1.104.5-6 增加 `resolv.conf`、`resolvectl`、
   `tailscale dns status`、默认路由、`tailscale status`）。

@@ -16,19 +16,22 @@ log "=== preinst $1 $(date -Is) ==="
 
 # 1) 组：先建组，再建用户（避免 useradd --user-group 在"组已存在"时失败）
 if ! getent group "$APPID" >/dev/null 2>&1; then
-  t 10 groupadd --system "$APPID" 2>>"$LOG" || log "警告: groupadd $APPID 失败（继续安装）"
+  t 10 groupadd "$APPID" 2>>"$LOG" || log "警告: groupadd $APPID 失败（继续安装）"
 fi
 
-# 2) 用户：存在即跳过；不存在则三种写法依次尝试，全部失败也只告警
+# 2) 用户：存在即跳过；不存在则三种写法依次尝试，全部失败也只告警。
+# 1.104.5-9（V1）：平台安装会自动建专用用户；这里是手动 dpkg/apt 安装的兜底。
+# 不再加 `--system`，让兜底账号落普通 UID 区间（TOS 审核要求 UID >= 1000）；
+# 已存在（平台建号/旧版本）时一律不迁移、不改 UID。
 if ! getent passwd "$APPID" >/dev/null 2>&1; then
-  if ! t 10 useradd --system --no-create-home --shell /usr/sbin/nologin --gid "$APPID" "$APPID" 2>>"$LOG"; then
-    if ! t 10 useradd --system --no-create-home --shell /usr/sbin/nologin "$APPID" 2>>"$LOG"; then
-      t 10 adduser --system --no-create-home --disabled-login --group "$APPID" 2>>"$LOG" \
-        || log "警告: 无法创建系统用户 $APPID（服务可能启动失败，但安装继续）"
+  if ! t 10 useradd --no-create-home --shell /usr/sbin/nologin --gid "$APPID" "$APPID" 2>>"$LOG"; then
+    if ! t 10 useradd --no-create-home --shell /usr/sbin/nologin "$APPID" 2>>"$LOG"; then
+      t 10 adduser --no-create-home --disabled-login --group "$APPID" 2>>"$LOG" \
+        || log "警告: 无法创建专用用户 $APPID（服务可能启动失败，但安装继续）"
     fi
   fi
 fi
-getent passwd "$APPID" >/dev/null 2>&1 && log "系统用户 $APPID 就绪（uid=$(id -u "$APPID" 2>/dev/null)）"
+getent passwd "$APPID" >/dev/null 2>&1 && log "专用用户 $APPID 就绪（uid=$(id -u "$APPID" 2>/dev/null)）"
 
 # 3) /dev/net/tun：缺失时创建；失败不阻断
 if [ ! -c /dev/net/tun ]; then

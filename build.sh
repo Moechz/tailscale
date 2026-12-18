@@ -170,6 +170,8 @@ PYW
   cp "$ASSETS_DIR/$APP_ID.env.example" "$APP/$APP_ID.env.example"
   cp "$ASSETS_DIR/privacy-policy.html" "$APP/privacy-policy.html"
   cp "$ASSETS_DIR/PROVENANCE.md" "$APP/PROVENANCE.md"
+  # 1.104.5-9（V1）：随包给出非 root 运行声明与证据，便于审核静态核对。
+  cp "$ASSETS_DIR/ROOT-PRIVILEGE.md" "$APP/ROOT-PRIVILEGE.md"
 
   # ---- doc 白名单（copyright / changelog 才会幸存）----
   cp "$DL_DIR/LICENSE" "$STAGE_DIR/usr/share/doc/$APP_ID/copyright"
@@ -188,8 +190,9 @@ PYW
     echo "  * 1.104.5-8：主服务启动时间不再包含 guard；guard 自身 TimeoutStartSec=20、每个 CLI timeout 5"
     echo "  * 1.104.5-8：tailscale/tailscale-web 的 StartLimitIntervalSec=0，反复失败后仍可手动启动"
     echo "  * 1.104.5-8：postinst 先 reset-failed 再 restart；prerm/postrm 同步 disable tailscale-guard"
-    echo "  * 两个单元 Restart=on-failure + RestartSec=5（仅异常重启，应用中心 stop 仍生效）"
-    echo "  * tailscaled 启动前以 root 兜底加载 tun 并创建 /dev/net/tun（失败不阻断）"
+    echo "  * 1.104.5-9：按 S05 移除主/web 单元的 Restart=/RestartSec=，生命周期交由 App Center（崩溃不再自愈，需重新启用）"
+    echo "  * 1.104.5-9：按 V1 移除主单元里以 root 执行的 ExecStartPre；User=/Group=tailscale 提到 [Service] 最前"
+    echo "  * 1.104.5-9：手动安装兜底建号改用普通 UID（>=1000），并随包提供 ROOT-PRIVILEGE.md"
     echo "  * 控制台经平台 nginx 反代至 /tailscale/，仅监听回环 8088"
     echo "  * 自动创建 TOS 缺失的 /dev/net/tun；state 落 /var/lib/tailscale"
     echo "  * postinst 诊断快照含 resolv.conf / resolvectl / tailscale dns status / 默认路由 / tailscale status"
@@ -205,7 +208,8 @@ PYW
             "$STAGE_DIR/etc/systemd/system/$APP_ID-guard.service" \
             "$STAGE_DIR/etc/tmpfiles.d/$APP_ID.conf" \
             "$STAGE_DIR/etc/polkit-1/rules.d/49-tailscale-resolved.rules" \
-            "$APP/$APP_ID.env.example" "$APP/privacy-policy.html" "$APP/PROVENANCE.md" <<'PYT'
+            "$APP/$APP_ID.env.example" "$APP/privacy-policy.html" "$APP/PROVENANCE.md" \
+            "$APP/ROOT-PRIVILEGE.md" <<'PYT'
 import sys
 for p in sys.argv[1:]:
     with open(p, 'rb') as f: d = f.read()
@@ -325,27 +329,31 @@ PYS
   chk "主单元 User=tailscale"        grep -q '^User=tailscale$' "$U"
   if grep -q '^User=root$' "$U"; then bad "主单元不得 User=root"; else ok "主单元非 root"; fi
   chk "主单元 ExecStart 无变量展开"   grep -qE '^ExecStart=[^$]*$' "$U"
-  chk "主单元 Restart=on-failure"     grep -q '^Restart=on-failure$' "$U"
-  chk "主单元 RestartSec=5"           grep -q '^RestartSec=5$' "$U"
+  # 1.104.5-9（S05）：审核要求取消 Restart=；主/web 都不得再配置。
+  if grep -qE '^Restart=' "$U" "$W"; then bad "主/web 单元不得配置 Restart=（S05）"; else ok "主/web 单元无 Restart（S05）"; fi
   chk "主单元 StartLimitBurst=5"      grep -q '^StartLimitBurst=5$' "$U"
   # 1.104.5-8（issue #3）：关掉限流，避免反复失败后 start 被拒绝
   chk "主单元 StartLimitIntervalSec=0" grep -q '^StartLimitIntervalSec=0$' "$U"
-  if grep -q '^Restart=always' "$U" "$W"; then bad "单元不得 Restart=always（App Center 需可停止）"; else ok "单元非 always 重启"; fi
-  chk "主单元 TUN 兜底（root）"       grep -q '^ExecStartPre=-+/bin/sh -c .*mknod /dev/net/tun' "$U"
+  # 1.104.5-9（V1）：unit 内不得再有 root `+` 命令；User/Group 必须在文件前 20 行。
+  if grep -qE '^ExecStart(Pre|Post)?=.*\+' "$U" "$W" "$G"; then bad "unit 不得含 root + 前缀命令（V1）"; else ok "unit 无 root + 前缀命令（V1）"; fi
+  chk "主单元 User/Group 在前 20 行"  bash -c 'head -20 "$1" | grep -q "^User=tailscale$" && head -20 "$1" | grep -q "^Group=tailscale$"' _ "$U"
   chk "主单元含 CAP_NET_ADMIN"       grep -q 'CAP_NET_ADMIN' "$U"
   chk "主单元 NoNewPrivileges"       grep -q '^NoNewPrivileges=true' "$U"
+  chk "随包 ROOT-PRIVILEGE.md"       test -f "$APP/ROOT-PRIVILEGE.md"
   # guard 必须完全离开主服务的启动事务（ExecStartPost 会计入 TimeoutStartSec）
   if grep -q '^ExecStartPost=' "$U"; then bad "主单元不得再有 ExecStartPost（guard 必须独立）"; else ok "主单元无 ExecStartPost"; fi
   chk "web 单元仅回环 8088"          grep -q '127.0.0.1:8088' "$W"
   chk "web 单元 Requires=tailscale"  grep -q '^Requires=tailscale.service$' "$W"
   chk "web 单元 After=tailscale"     grep -q '^After=tailscale.service$' "$W"
-  chk "web 单元 Restart=on-failure"  grep -q '^Restart=on-failure$' "$W"
+  chk "web 单元 User=tailscale"      grep -q '^User=tailscale$' "$W"
+  chk "web 单元 User/Group 在前 20 行" bash -c 'head -20 "$1" | grep -q "^User=tailscale$" && head -20 "$1" | grep -q "^Group=tailscale$"' _ "$W"
   chk "web 单元 StartLimitBurst=5"   grep -q '^StartLimitBurst=5$' "$W"
   chk "web 单元 StartLimitIntervalSec=0" grep -q '^StartLimitIntervalSec=0$' "$W"
   # guard 独立单元（1.104.5-8）
   chk "guard 单元存在"                test -f "$G"
   chk "guard Type=oneshot"            grep -q '^Type=oneshot$' "$G"
   chk "guard User=tailscale"          grep -q '^User=tailscale$' "$G"
+  chk "guard User/Group 在前 20 行"   bash -c 'head -20 "$1" | grep -q "^User=tailscale$" && head -20 "$1" | grep -q "^Group=tailscale$"' _ "$G"
   chk "guard After=tailscale"         grep -q '^After=tailscale.service$' "$G"
   chk "guard Wants=tailscale"         grep -q '^Wants=tailscale.service$' "$G"
   chk "guard BindsTo=tailscale"       grep -q '^BindsTo=tailscale.service$' "$G"

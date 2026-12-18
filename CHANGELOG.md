@@ -1,5 +1,72 @@
 # Changelog
 
+## 1.104.5-9 — 2026-12-18
+
+aarch64 的 `1.104.5-8` 收到 On-Hold（`Root Privilege Exemption Available`）。
+邮件摘要的 CODE 列表为空，逐字读正文后实际有两项（附件复核报告同样列出）：
+
+1. **S05**：`Service unit should not configure the Restart parameter`；
+   package-check 补充为 `consider removing Restart= (non-blocking)`。邮件要求
+   「在后续版本处理，下次复审验证」，本轮 resubmit 前顺手修掉。
+2. **V1**：`The application runs with root privileges`。原文 ISSUE：
+   `Package inspection: systemd unit does not declare a non-root account or
+   explicitly set a non-root User= => the service runs as root (evidence:
+   tailscale.service, tailscale.service)`；REMEDIATION 给的是 root 豁免通道，
+   同时复核报告写「apply for an exemption **or declare a non-root user**」。
+
+本版只改打包层/单元/维护脚本/文档；上游二进制仍是官方 1.104.5 静态包（sha256 钉死）。
+
+### 0. 根因判断
+
+- **S05 属实但按报告只是提示项**：主单元与 web 单元都配了
+  `Restart=on-failure` + `RestartSec=5`。本次按审核口径全部移除。
+- **V1 与提交包的事实不符，但确有可消除的 root 痕迹**：
+  - 提交的 aarch64 包（SHA-256 `adac8f00...`）里 `init.d/tailscale.service` 与
+    `/etc/systemd/system/tailscale.service` **逐字节相同，都已写
+    `User=tailscale` / `Group=tailscale`**；web、guard 两单元也同样显式写
+    `User=tailscale`。并不是真的以 root 运行。
+  - 但主单元确实有一行 **以 root 执行的**
+    `ExecStartPre=-+/bin/sh -c '... modprobe tun ... mknod /dev/net/tun ...'`
+    （systemd 的 `+` 前缀），这是包内唯一 root 执行入口；另外 `[Unit]` 段有
+    多行中文注释，把 `User=` 推到了文件第 16 行。静态检查很可能因此没读到
+    账号声明（x86_64 同包在另一条审核里未触发 V1）。
+  - 本版把这两点都消除，且不改运行行为：TUN 的创建本来就由
+    `preinst`/`postinst`/`/etc/tmpfiles.d/tailscale.conf` 覆盖。
+
+### 1. 修复内容
+
+- **S05**：删除 `tailscale.service` 与 `tailscale-web.service` 的
+  `Restart=on-failure` / `RestartSec=5`；保留独立的 `tailscale-guard.service`、
+  `StartLimitIntervalSec=0`、`StartLimitBurst=5` 与开机自启。
+- **V1**：
+  - 删除主单元中以 root 执行的 `ExecStartPre=-+...`；unit 内不再有任何
+    `+` 前缀命令，`tailscaled`、`tailscale web`、guard、`--cleanup` 全部以
+    `User=tailscale` 运行。
+  - 三个 unit 把 `User=tailscale` / `Group=tailscale` 紧接 `[Service]` 段首；
+    `[Unit]` 段不再堆叠长注释，说明文字移到账号声明之后，静态检查可直接读到。
+  - `preinst`/`postinst` 的手动安装兜底建号去掉 `--system`（新账号落普通 UID
+    区间 ≥1000，符合审核标准）；平台已建/旧版本账号一律不迁移、不改 UID。
+  - 新增随包 `ROOT-PRIVILEGE.md`：三处账号声明一致、无 root 命令、最小能力面与
+    可复核命令，供静态/人工复核。
+  - `build.sh` verify 增加回归断言：主/web 单元无 `Restart=`、unit 无 `+` root
+    命令、`User=`/`Group=` 必须出现在文件前 20 行、随包存在 `ROOT-PRIVILEGE.md`。
+- **文档**：README 增加「服务生命周期与崩溃恢复」并同步移除 Restart 后的
+  「起不来」判读；PROVENANCE 记录 -9 的两项改动。
+
+### 2. 代价与风险
+
+- 移除 `Restart=` 后，`tailscaled` 或 web 进程崩溃/被杀**不会再自动拉起**。
+  替代方案是用户在应用中心重新启用/启动（或手动
+  `systemctl start tailscale tailscale-web`）；开机自启不受影响。这是按平台
+  S05 口径做的取舍，避免 systemd 与 App Center 双重管理。
+- V1 的判断基于静态文件事实，未申请 root 豁免（本包不需要 root；且本会话
+  不回复审核邮件）。若下次复审仍报 V1，应在回信中附上 package SHA-256、
+  `User=`/`Group=` 行号与 `ROOT-PRIVILEGE.md` 说明。
+- 移除 root TUN 兜底后，开机极早期若 tmpfiles 尚未创建 `/dev/net/tun`，
+  `tailscaled` 可能先失败一次；`preinst`/`postinst` 与 tmpfiles 已覆盖正常
+  路径，且 `StartLimitIntervalSec=0` 允许用户在应用中心重试。
+- 本沙箱无法启动真实 systemd；只做 `systemd-analyze verify` + 隔离进程验证。
+
 ## 1.104.5-8 — 2026-12-10
 
 issue #3：「TOS 7.0.1652 上安装 / 启用 1.104.5-7 后不启动，控制台
